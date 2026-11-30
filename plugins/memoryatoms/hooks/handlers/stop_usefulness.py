@@ -10,7 +10,8 @@ from pathlib import Path
 from wg_core import _atom_debug_error, _now_iso
 import i18n   # lib/：給人看的提示走語言表
 from wg_release_rules import user_turn as _user_turn, in_turn
-from wg_evasion import claims_completion, get_current_turn_text
+from wg_evasion import claims_completion, claims_outcome_done, get_current_turn_text, get_last_assistant_text, is_test_command
+import wg_atoms_selfreport as selfreport
 
 
 _ACCESSED_FILES_CAP = 500  # accessed_files state 條目上限（超出裁最舊）
@@ -177,17 +178,40 @@ def _budgeted_embed_fn(raw_embed_fn, uconf: Dict[str, Any]):
 # ─── 注入→使用→結果 閉環歸因 ───────────────────────────────────
 
 
-def _detect_turn_outcome(
+def _turn_has_output(state: Dict[str, Any], session_id: Optional[str], turn_seq: int, since: int) -> bool:
+    """本回合有實際產出：自己改了檔（modified_files，記帳時已排除暫存路徑），或跑綠了測試（verify_receipts：測試指令、
+    exit code 是 0 或沒回、沒有 FAIL 哨兵；跑紅的會進 failing_tests，由 fail 訊號先接走）。"""
+    for m in state.get("modified_files") or []:
+        if not isinstance(m, dict) or (session_id and m.get("session_id", session_id) != session_id):
+            continue
+        if in_turn(m.get("last_turn_seq", m.get("turn_seq")), turn_seq, since):
+            return True
+    receipts = (state.get("verify_receipts") or {}).get(session_id or "") or []
+    for r in receipts if isinstance(receipts, list) else []:
+        if not isinstance(r, dict) or not in_turn(r.get("turn_seq"), turn_seq, since):
+            continue
+        if not is_test_command(str(r.get("cmd") or "")) or r.get("exit_code") not in (None, 0):
+            continue
+        if any(isinstance(x, dict) and x.get("verdict") == "FAIL" for x in r.get("sentinels") or []):
+            continue
+        return True
+    return False
+
+
+def _turn_outcome_kind(
     state: Dict[str, Any], last_text: str, session_id: Optional[str] = None,
     config: Optional[Dict[str, Any]] = None,
-) -> Optional[bool]:
-    """3 值 success 偵測（複用既有訊號）。回 True(+1)/False(0)/None(unknown=no-op)。
+) -> str:
+    """這回合的結果：fail／success／success_weak／unknown（fail 訊號優先）。
 
-      - 0（fail）：**本 turn** failing_tests 非空 / 本 turn evasion_flag /
+      - fail：**本 turn** failing_tests 非空 / 本 turn evasion_flag /
         wisdom_retry_count≥2（error / 糾正 / retry / evasion 任一）；
         本回合使用者糾正（usefulness.friction_as_fail，預設開）→ fail。
-      - +1（success）：宣告完成（claims_completion）且無上述 fail 訊號（硬正向）。
-      - None（unknown）：既無完成宣告也無 fail 訊號 → 不動 (α,β)，防雜訊污染。
+      - success：宣告完成且無上述 fail 訊號。完成判法看 usefulness.success_signals（讀不到鍵＝關，同出廠值）：
+        關＝共用的 claims_completion；開＝claims_outcome_done（共用完成詞表加結算專用的完成說法）。
+      - success_weak（只在 success_signals 開時）：沒宣告完成，但本回合有產出（改了檔或跑綠了測試，_turn_has_output）
+        且無 fail 訊號。沒宣告的寫碼回合佔大宗（實機量 30 場約一半的寫碼回合不寫完成詞），不認它，卡片分數幾乎不動。
+      - unknown：既無完成宣告、也沒產出（純問答、只查不改）→ 確定被用到的卡只算半次（usefulness.unknown_used_weight，0＝不動分數）。
 
     failing_tests 只認本回合（規則 TURN_SINCE_USER_PROMPT：使用者打字開的回合起，同伴訊息、背景通知不另開回合）：
     全量累積會讓早前回合的舊失敗污染後續每個回合的 outcome。無 turn_seq 的 entry（升級前
@@ -213,14 +237,55 @@ def _detect_turn_outcome(
         from wg_friction import correction_in_turn
         corrected = correction_in_turn(state, turn_seq, since, config)
     if failing or evasion or retry >= 2 or corrected:
-        return False
-    if last_text and claims_completion(last_text):
-        return True
-    return None
+        return "fail"
+    signals = _success_signals(config)
+    claims_done = claims_outcome_done if signals else claims_completion
+    if last_text and claims_done(last_text):
+        return "success"
+    if signals and _turn_has_output(state, session_id, turn_seq, since):
+        return "success_weak"
+    return "unknown"
 
 
-def _bump_outcome_stats(state: Dict[str, Any], outcome: Optional[bool]) -> None:
-    """per-turn outcome 三值計數（success/fail/unknown）。SessionEnd flush 成
+def _success_signals(config: Optional[Dict[str, Any]]) -> bool:
+    """usefulness.success_signals：開＝成功訊號放寬（結算專用完成說法＋有產出算 success_weak）；讀不到鍵＝關。"""
+    return ((config or {}).get("usefulness", {}) or {}).get("success_signals", False) is True
+
+
+_OUTCOME_OF_KIND = {"success": True, "success_weak": True, "fail": False, "unknown": None}
+
+# 結算時的第三種結果：回合成敗不明（unknown，fail 訊號已在 _turn_outcome_kind 優先判掉）但卡確定被用到
+# → 送 use/success 帶權重 usefulness.unknown_used_weight（0.5＝算半次；出廠與讀不到鍵都是 0＝關掉，unknown 照舊不動分數）
+UNKNOWN_USED = "unknown_used"
+UNKNOWN_USED_WEIGHT_DEFAULT = 0.0
+FULL_WEIGHT = 1.0
+
+
+def _unknown_used_weight(uconf: Dict[str, Any]) -> float:
+    """usefulness.unknown_used_weight，0～1；不是這範圍的數字就印 stderr、用出廠值。"""
+    raw = uconf.get("unknown_used_weight", UNKNOWN_USED_WEIGHT_DEFAULT)
+    try:
+        weight = float(raw)
+    except (TypeError, ValueError):
+        weight = -1.0
+    if isinstance(raw, bool) or not 0.0 <= weight <= 1.0:
+        print(f"usefulness.unknown_used_weight={raw!r} is not a number in 0..1; using {UNKNOWN_USED_WEIGHT_DEFAULT}",
+              file=sys.stderr)
+        return UNKNOWN_USED_WEIGHT_DEFAULT
+    return weight
+
+
+def _detect_turn_outcome(
+    state: Dict[str, Any], last_text: str, session_id: Optional[str] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Optional[bool]:
+    """3 值 outcome：True(+1，success 與 success_weak 同權重)／False(0，fail)／None(unknown＝no-op)。判法見 _turn_outcome_kind。"""
+    return _OUTCOME_OF_KIND[_turn_outcome_kind(state, last_text, session_id, config)]
+
+
+def _bump_outcome_stats(state: Dict[str, Any], outcome: Optional[bool], weak: bool = False) -> None:
+    """per-turn outcome 三值計數（success/fail/unknown）；weak＝這筆 success 是沒宣告、靠產出判的（success_weak），
+    另記 success_weak（是 success 的子集，不另算進總數）。SessionEnd flush 成
     unknown 比率遙測——unknown 系統性偏高＝完成語 regex 失配、α/β 晉升軌
     靜默停滯的早期訊號。與 α/β 歸因同守 once-per-turn（caller 已以
     usefulness_attributed_seq 守門）。"""
@@ -229,6 +294,8 @@ def _bump_outcome_stats(state: Dict[str, Any], outcome: Optional[bool]) -> None:
     )
     key = "success" if outcome is True else "fail" if outcome is False else "unknown"
     stats[key] = int(stats.get(key, 0)) + 1
+    if weak and outcome is True:
+        stats["success_weak"] = int(stats.get("success_weak", 0)) + 1
 
 
 def _sub_waiting(rec: Dict[str, Any]) -> bool:
@@ -241,7 +308,8 @@ def _attribute_usefulness(
     transcript, last_text: str, transcript_text: Optional[str] = None,
 ) -> None:
     """per-turn 注入→使用→結果歸因：對 turn_injected + 本 turn sub-agent 注入中
-    「被判 used 且 outcome 決定性」者 → record_usefulness(α/β，走 funnel)。
+    「被判 used 且 outcome 決定性」者 → ServerProxy.enqueue（沒設伺服器＝record_usefulness 寫 α/β，走 funnel）；
+    outcome unknown（沒有 fail 訊號）但被判 used 的 → use/success 帶權重 unknown_used_weight（算半次，0＝不送）。
 
     once-per-turn：以 turn_seq 守門（blocked turn 多次 Stop 不重複計）；同一 turn 後來才收到結果的子代理紀錄
     （規則 SUBAGENT_RESULT_FROM_SUBAGENT_STOP）照結算，主回合注入與 outcome 計數不重算。fail-open。
@@ -258,7 +326,12 @@ def _attribute_usefulness(
                                  for r in state.get("subagent_injections") or []):
             return  # 本 turn 已歸因，也沒有新收到結果的子代理紀錄
 
-        from lib.atom_access import record_usefulness
+        try:
+            from lib.server_proxy import get_proxy   # 卡被用的事件：沒設伺服器＝今天的 record_usefulness
+        except ImportError as e:   # 降級要出聲：這回合的用處歸因整段不記
+            print(f"[memory-server] lib.server_proxy not importable ({e}); usefulness not recorded this turn",
+                  file=sys.stderr)
+            return
         from wg_atoms import (
             detect_atom_use, detect_atom_use_v2, resolve_atom_path, make_embed_tiebreak_fn,
         )
@@ -276,9 +349,13 @@ def _attribute_usefulness(
             get_current_turn_text(transcript, text=transcript_text)
             if (transcript or transcript_text) else ""
         )
-        outcome = _detect_turn_outcome(state, last_text, session_id, config)
+        kind = _turn_outcome_kind(state, last_text, session_id, config)
+        outcome = _OUTCOME_OF_KIND[kind]
         if not turn_done:
-            _bump_outcome_stats(state, outcome)
+            _bump_outcome_stats(state, outcome, weak=(kind == "success_weak"))
+        half_weight = _unknown_used_weight(uconf)
+        # 結算用的結果：unknown 且權重 > 0 → 被用到的卡算半次（UNKNOWN_USED）；其餘同 outcome
+        settle = UNKNOWN_USED if outcome is None and half_weight > 0 else outcome
 
         turn_seq_now = int(state.get("turn_seq", 0))
         rescue_map: Dict[str, List[str]] = {}
@@ -325,16 +402,33 @@ def _attribute_usefulness(
                 )
             if not det.get("used"):
                 return
-            slot = pending.setdefault(name, {"path": path_str, "outcomes": set()})
-            slot["outcomes"].add(bool(decided))
+            _mark_used(name, path_str, decided)
 
-        # 1) UPS per-turn 注入（turn_injected）— 比對本 turn assistant 活動文字；本 turn 已結算過就不重算
-        for entry in ([] if turn_done else state.get("turn_injected") or []):
-            name = entry.get("name", "")
-            path_str = entry.get("path", "")
-            if not name or not path_str:
-                continue
-            _consider(name, path_str, _read(path_str), turn_text, outcome)
+        def _mark_used(name: str, path_str: str, decided: Any) -> None:   # decided：True／False／UNKNOWN_USED
+            slot = pending.setdefault(name, {"path": path_str, "outcomes": set()})
+            slot["outcomes"].add(decided if decided == UNKNOWN_USED else bool(decided))
+
+        # 1) UPS per-turn 注入（turn_injected）；本 turn 已結算過就不重算。
+        #    回覆最後一則有自報（wg_atoms_selfreport）→ 照自報：used 清單裡的算用到，unused 與沒提到的算沒用到；
+        #    沒自報 → 比對本 turn assistant 活動文字猜（detect_atom_use_v2）。來源計數記在 outcome_stats 的 self_report／heuristic
+        #    （只在自報開著時記；關著＝只有猜法，不記來源）。
+        injected = [e for e in ([] if turn_done else state.get("turn_injected") or [])
+                    if e.get("name") and e.get("path")]
+        attribution_source = ""
+        report: Dict[str, Any] = {"found": False}
+        if injected and selfreport.enabled(config):
+            final_text = (get_last_assistant_text(transcript, text=transcript_text, min_chars=1)
+                          if (transcript or transcript_text) else "") or last_text
+            report = selfreport.parse(final_text, [e["name"] for e in injected])
+            attribution_source = "self_report" if report["found"] else "heuristic"
+            stats = state.setdefault("outcome_stats", {"success": 0, "fail": 0, "unknown": 0})
+            stats[attribution_source] = int(stats.get(attribution_source, 0)) + 1
+        for entry in injected:
+            name, path_str = entry["name"], entry["path"]
+            if not report["found"]:
+                _consider(name, path_str, _read(path_str), turn_text, settle)
+            elif settle is not None and name in report["used"]:
+                _mark_used(name, path_str, settle)
 
         # 2) sub-agent 注入（state["subagent_injections"]），規則 SUBAGENT_RESULT_FROM_SUBAGENT_STOP：收到結果才結。
         #    背景子代理還沒收尾（status 仍是 async_launched）→ 標 waiting、不結，不管是哪個回合派出的；
@@ -355,7 +449,7 @@ def _attribute_usefulness(
                     rec["skipped"] = "stale_turn"
                 continue
             status = str(rec.get("status", "") or "").lower()
-            sub_outcome = outcome
+            sub_outcome = settle
             if any(k in status for k in ("error", "fail", "abort", "cancel")):
                 sub_outcome = False  # agent 出錯 → fail（覆寫 turn outcome）
             # 只看子代理自己的產出；接上父回合全文會讓「父採用、子沒採用」變成假的結果衝突（Codex #8 反例）。
@@ -373,15 +467,21 @@ def _attribute_usefulness(
                 _consider(aname, str(p), _read(str(p)), match_text, sub_outcome, origin="subagent")
             rec["attributed"] = True  # 本 turn 已處理（含 no-op，避免下 turn 重算）
 
-        attributed = []  # (atom, success) for telemetry
-        conflicted: List[str] = []
+        attributed = []  # (atom, success, weight) for telemetry
+        conflicted: List[str] = []   # 結果不一致（含半次碰上子代理失敗）→ 不送
         for name, slot in pending.items():
             if len(slot["outcomes"]) != 1:
                 conflicted.append(name)
                 continue
             decided = next(iter(slot["outcomes"]))
-            record_usefulness(Path(slot["path"]), used=True, success=decided, source="hook:usefulness")
-            attributed.append((name, decided))
+            weight = half_weight if decided == UNKNOWN_USED else FULL_WEIGHT
+            success = decided is not False
+            proxy = get_proxy((state.get("session") or {}).get("cwd"))
+            proxy.enqueue(proxy.use_envelope(Path(slot["path"]), success, weight=weight), atom_path=Path(slot["path"]))
+            attributed.append((name, success, weight))
+        if not turn_done and any(w != FULL_WEIGHT for _, _, w in attributed):
+            stats = state.setdefault("outcome_stats", {"success": 0, "fail": 0, "unknown": 0})
+            stats["success_half"] = int(stats.get("success_half", 0)) + 1   # unknown 的子集：這回合有卡算了半次
 
         if turn_seq:
             state["usefulness_attributed_seq"] = turn_seq
@@ -389,9 +489,12 @@ def _attribute_usefulness(
             entry = {
                 "turn_seq": turn_seq,
                 "outcome": ("+1" if outcome is True else "0" if outcome is False else "unknown"),
-                "atoms": [{"atom": a, "success": s} for a, s in attributed],
+                "atoms": [{"atom": a, "success": s, **({} if w == FULL_WEIGHT else {"weight": w})}
+                          for a, s, w in attributed],
                 "at": _now_iso(),
             }
+            if attribution_source:
+                entry["attribution_source"] = attribution_source
             if conflicted:
                 entry["conflicted"] = conflicted
             state.setdefault("usefulness_log", []).append(entry)

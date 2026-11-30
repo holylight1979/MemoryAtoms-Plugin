@@ -42,7 +42,8 @@ from .atom_taxonomy import gate_enabled as _taxonomy_gate_enabled
 from .narrative_date import narrative_date_error
 from .project_root import resolve_project_root
 from .realm_gate import is_core_root
-from .sensitive_gate import SECRET_DIR_NAME, is_secret_path, secret_value_found
+from .sensitive_gate import SECRET_DIR_NAME, is_secret_path, secret_value_found, sensitive_words, write_fields_text
+from .identity import current_user
 try:
     from . import i18n
 except ImportError:  # 頂層模組載入（hooks／CLI 把 lib 加進 sys.path）
@@ -79,11 +80,16 @@ VALID_SOURCES = frozenset({
     "tool:sync-memory-index",
     "tool:atom-io-audit",  # 稽核帳壞行修復（tools/atom-io-audit.py --repair 改寫的那幾行標這個來源）
     "tool:undo",
+    "server:extract",  # 記憶伺服器萃取的候選卡（客端照回信 job/candidate_atom 寫卡）
+    "server:promote",  # 客端照記憶伺服器回信套用等級變更（lib/server_proxy.py RemoteServer._apply_job_level_change）
     "test",  # 測試用，等價測試 fixture 使用
 })
 def is_valid_source(source: str) -> bool:
     """列舉過的來源才收。"""
     return source in VALID_SOURCES
+
+# 背景萃取寫卡的來源：沒人在場判斷，命中隱私字眼就不寫（對話裡的 atom_write 才能宣告 secret／not_sensitive）
+BACKGROUND_EXTRACT_SOURCES = frozenset({"hook:user-extract", "hook:extract-worker", "server:extract"})
 
 # SPEC §7.4 sensitive audience triggers auto-pending
 SENSITIVE_AUDIENCE = frozenset({"architecture", "decision"})
@@ -331,6 +337,34 @@ def write_text_lf(path: Path, content: str) -> None:
 _atomic_write = write_text_lf  # 既有呼叫名（atom_access、changelog-roll 等 import 這個名字）
 
 
+def same_user(a: Optional[str], b: Optional[str]) -> bool:
+    """帳號比對：Windows 帳號不分大小寫（Alice 跟 alice 是同一人），其他平台照字比。"""
+    if os.name == "nt":
+        return (a or "").casefold() == (b or "").casefold()
+    return a == b
+
+
+def write_sensitive_pending(title: str, knowledge: Iterable[Any], mem_root: Optional[Path] = None) -> bool:
+    """背景萃取命中隱私字眼、不寫卡的那條知識，落根層 personal/auto/<本人>/_pending.candidates.md 等人審，行首加 [sensitive]。
+    只落根層：根層 .gitignore 擋 memory/personal/*；專案層的 personal/ 可能進版控。寫進去回 True；寫不進去 stderr 一行回 False。"""
+    from .memory_layout import assert_memory_path_allowed, pending_dir
+    auto_dir = pending_dir(mem_root or GLOBAL_MEMORY_DIR, current_user())
+    pending_file = auto_dir / "_pending.candidates.md"
+    if not assert_memory_path_allowed(pending_file):
+        return False
+    lines = [re.sub(r"\s+", " ", str(k)).strip() for k in knowledge or []]
+    body = " / ".join(ln for ln in lines if ln)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        auto_dir.mkdir(parents=True, exist_ok=True)
+        with open(pending_file, "a", encoding="utf-8", newline="\n") as f:
+            f.write(f"- [sensitive] [{now}] {title}: {body}\n")
+    except OSError as e:
+        print(f"[atom_io] sensitive candidate {title!r} not written to {pending_file}: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def _find_project_root(cwd: Optional[str]) -> Optional[Path]:
     """cwd 所屬的專案根（單一來源 lib/project_root，與 wg_core.find_project_root 同規則）。找不到回 None。"""
     if not cwd:
@@ -484,6 +518,9 @@ def _resolve_target_impl(
         return {"error": "scope=role requires 'role' parameter"}
     if scope == "personal" and not user:
         return {"error": "scope=personal requires 'user' parameter"}
+    # personal/<u>/ 只給本人注入：u 填成別人等於替別人塞卡。呼叫點（MCP、背景萃取、伺服器回信）都是寫本人，沒有代寫情境，不留豁免。
+    if scope == "personal" and not same_user(user, current_user()):
+        return {"error": i18n.t("hook.atom_io.personal_not_self", current=current_user(), user=user)}
 
     if scope == "personal":
         # 本人跨專案 personal：~/.claude/memory/personal/<user>/。登記在不進版控的 personal/_personal_index.json，
@@ -622,7 +659,7 @@ def write_index(
     triggers_list = list(triggers)
 
     from .atom_index_json import (
-        upsert_atom, load_atom_index_json, TRIGGER_MAX_LEN, validate_depends,
+        index_lock, upsert_atom, load_atom_index_json, TRIGGER_MAX_LEN, validate_depends,
     )
     too_long = [t for t in triggers_list if len(t) > TRIGGER_MAX_LEN]
     if too_long:
@@ -673,25 +710,37 @@ def write_index(
         if entry is None:
             em = find_entry_line(text)
             entry = split_related(em.group(1)) if em else []
-    upsert_atom(
-        mem_dir=base_dir,
-        name=slug,
-        path=rel_path,
-        triggers=triggers_list,
-        scope=scope,
-        depends=depends,
-        related=related,
-        aka=aka,
-        entry=entry,
-    )
+    # 讀改寫整段的跨行程鎖在 upsert_atom 裡（這裡再拿是重入）；外層先拿只為接住狀態，沒拿到鎖要留在稽核帳與回傳
+    # 索引檔在卻讀不到：upsert_atom 丟 OSError、索引沒動 → 照本函式慣例回 ok=False（不冒例外），鎖狀態照帶
     index_path = base_dir / "_atom_index.json"
-    _audit_log({
+    lock_extra: Dict[str, Any] = {}
+    with index_lock(base_dir) as lock_status:
+        if lock_status != "ok":
+            lock_extra["index_lock"] = lock_status
+        try:
+            upsert_atom(
+                mem_dir=base_dir,
+                name=slug,
+                path=rel_path,
+                triggers=triggers_list,
+                scope=scope,
+                depends=depends,
+                related=related,
+                aka=aka,
+                entry=entry,
+            )
+        except OSError as e:
+            return WriteResult(ok=False, path=index_path, audit_id=audit_id, extra=lock_extra,
+                               error=f"index not written: {e}")
+    entry_log = {
         "audit_id": audit_id,
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "op": "index", "source": source,
         "path": str(index_path), "slug": slug,
-    })
-    return WriteResult(ok=True, path=index_path, audit_id=audit_id)
+    }
+    entry_log.update(lock_extra)
+    _audit_log(entry_log)
+    return WriteResult(ok=True, path=index_path, audit_id=audit_id, extra=lock_extra)
 
 
 def write_index_full(
@@ -825,6 +874,7 @@ def append_atom_file(
         return WriteResult(ok=False, audit_id=audit_id,
                            error="append: provenance/quote given but the atom has no metadata block to write them into")
     content = _append_auto_depends(content, [knowledge, provenance], fp)
+    content = _stamp_verified_text(content) or content   # 改寫知識＝剛重新確認過
     err = validate_atom_content(content)
     if err:
         return WriteResult(ok=False, audit_id=audit_id,
@@ -906,6 +956,48 @@ def _drop_meta_line(text: str, label: str) -> str:
     return head + text[end:]
 
 
+def _stamp_verified_text(text: str, day: Optional[str] = None) -> Optional[str]:
+    """檔頭寫 `- Verified-at: 日期`：已有就原地換，沒有就插在 Created-at → Confidence → Author 之後（只動這一行）。
+    三個欄位都沒有就補到 metadata 區塊末；連 metadata 區塊都沒有回 None。
+    day 預設本機現在的「日期 時間」（YYYY-MM-DD HH:MM:SS）：同日相依檔改動時，健檢直接拿這個時間當卡片那端錨點；呼叫端明給 day 字串就照寫。
+    用本機而非 UTC：健檢拿它跟相依檔的本機改動時間比（tools/atom-health-check.py 同口徑），
+    用 UTC 日期在 UTC+8 的凌晨會蓋成昨天，剛驗過的卡仍被列疑似過期。"""
+    day = day or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"- Verified-at: {day}"
+    end = _header_end(text)
+    head = text[:end]
+    head2, n = re.subn(r"^-[ \t]*Verified-at:[ \t]*.*$", lambda _m: line, head, count=1, flags=re.MULTILINE)
+    if n:
+        return head2 + text[end:]
+    for label in ("Created-at", "Confidence", "Author"):
+        m = re.search(rf"^-[ \t]*{label}:[ \t]*.*$", head, re.MULTILINE)
+        if m:
+            return head[:m.end()] + "\n" + line + head[m.end():] + text[end:]
+    return _insert_meta_line(text, line)
+
+
+def stamp_verified(file_path: Path, day: Optional[str] = None) -> bool:
+    """替一張卡蓋驗證日（`- Verified-at:`）。只動那一行，其餘 byte 不動；寫檔 LF、utf-8 無 BOM（原檔有 BOM 則保留）。
+    索引不記驗證日，不碰。成功回 True；讀寫失敗或檔頭無處可插回 False。"""
+    try:
+        raw = Path(file_path).read_bytes()
+    except OSError:
+        return False
+    had_bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+    new_text = _stamp_verified_text(text, day)
+    if new_text is None:
+        return False
+    if new_text == text:
+        return True
+    try:
+        with open(file_path, "wb") as fh:
+            fh.write((b"\xef\xbb\xbf" if had_bom else b"") + new_text.encode("utf-8"))
+    except OSError:
+        return False
+    return True
+
+
 def _append_header_fields(content: str, provenance: Optional[str], quote: Optional[str]) -> Optional[str]:
     """append 帶的 provenance／quote 寫進檔頭，三態同 replace：None＝不動；非空＝換掉該行（沒有就補）；""＝刪掉該行。
     呼叫者明給了就照寫，不靜默丟掉（以前 append 只收知識行）。沒有 metadata 區塊可補回 None。"""
@@ -981,6 +1073,7 @@ def edit_metadata(
     entry: Optional[List[str]] = None,
     provenance: Optional[str] = None,
     quote: Optional[str] = None,
+    verified: Optional[bool] = None,
     source: str = "mcp",
 ) -> WriteResult:
     """atom 元資料外科編輯 — 只替換 frontmatter 的 Trigger/Related/Tags/Aka/Entry/Source/Quote 行。
@@ -999,6 +1092,7 @@ def edit_metadata(
                 entry＝切入點代號，[] 刪掉整行 Entry、索引移除 entry 鍵）
         provenance/quote: str，渲染為 `- Source:`／`- Quote:` 整行；None 表不動；
             空字串表清成空（不刪行）。quote 由呼叫端先 lib.provenance.sanitize_quote
+        verified: True 時蓋今天的驗證日（`- Verified-at:`，原地換或補在 Created-at 後）；None／False 不動
         source: audit source（須在 VALID_SOURCES；預設 "mcp"）
     """
     audit_id = _gen_audit_id()
@@ -1040,6 +1134,12 @@ def edit_metadata(
                 error=f"frontmatter field not found and no metadata block to insert into: {label}",
             )
         new_text = replaced
+    if verified:
+        stamped = _stamp_verified_text(new_text)
+        if stamped is None:
+            return WriteResult(ok=False, audit_id=audit_id,
+                               error="frontmatter has no metadata block to insert Verified-at into")
+        new_text = stamped
 
     # ── SoT 先行：會進索引的欄位變更時先寫 _atom_index.json ──
     # triggers／entry：找不到索引就報錯，本檔還沒登錄就登錄。
@@ -1342,12 +1442,14 @@ def carry_replace_header(old: str, built: str, given: Iterable[str] = ()) -> str
     3. 舊卡檔頭有、built 沒有、呼叫者也沒明給（given 不含）的鍵 → 原行（同鍵多行就全部）帶回，放在舊卡裡它前面那個鍵之後。
        涵蓋 Related／Status／Audience 沒給時，以及 build 不認得的 Confirmations／Last-used／Tags／Type 等舊欄位。
        Author／Source／Quote／Depends／Supersedes 在進 build 前已由三態判定定案（_DECIDED_BEFORE_BUILD），不帶回。
-    知識段與行動段一律用 built 的（那是 replace 要換的內容）。舊卡沒有 H1 時原樣回 built。"""
+    4. Verified-at：改寫知識＝剛重新確認過，蓋本機今天（帶回的舊行原地換）。MCP replace 經 atom_io_cli build 只走到這裡、
+       不經 write_atom，蓋章放在這一步兩條路才一致。
+    知識段與行動段一律用 built 的（那是 replace 要換的內容）。舊卡沒有 H1 時用 built（照樣蓋章）。"""
     old_lines, new_lines = old.split("\n"), built.split("\n")
     oh1, oend = _header_span(old_lines)
     nh1, nend = _header_span(new_lines)
     if oh1 is None or nh1 is None:
-        return built
+        return _stamp_verified_text(built) or built
     given = set(given)
     old_kv = [(k, ln) for ln in old_lines[oh1 + 1:oend] if (k := _kv_key(ln))]
     old_by_key = dict(old_kv)
@@ -1374,7 +1476,8 @@ def carry_replace_header(old: str, built: str, given: Iterable[str] = ()) -> str
         present.add(key)
     old_title, new_title = old_lines[oh1][2:].strip(), new_lines[nh1][2:].strip()
     h1 = old_lines[oh1] if slugify(old_title) != slugify(new_title) else new_lines[nh1]
-    return "\n".join(new_lines[:nh1] + [h1] + head + new_lines[nend:])
+    carried = "\n".join(new_lines[:nh1] + [h1] + head + new_lines[nend:])
+    return _stamp_verified_text(carried) or carried
 
 
 def write_atom(
@@ -1461,6 +1564,15 @@ def write_atom(
                       + ", ".join(repr(t) for t in too_long)
                       + " — shorten the trigger; it would poison every later "
                         "validate_index run (atom_move exit 2).")
+
+    if source in BACKGROUND_EXTRACT_SOURCES and not secret:
+        words = sensitive_words(write_fields_text({"title": title, "triggers": triggers, "knowledge": knowledge,
+                                                   "actions": actions, "provenance": provenance, "quote": quote}))
+        if words:
+            sep = i18n.t("hook.sensitive_gate.list_sep")
+            err = i18n.t("hook.atom_io.sensitive_background", source=source, words=sep.join(words[:5]))
+            print(f"[atom_io] {err}", file=sys.stderr)
+            return WriteResult(ok=False, audit_id=audit_id, error=err, extra={"blocked": "sensitive"})
 
     # ── Realm gate：專案專屬內容不得落 global（所有 mode；skip_gate 跳不過）──
     # 裁決在 lib/realm_gate.py 單源；cwd 缺（純程式寫手無 session 脈絡）或 cwd∈~/.claude
@@ -1624,6 +1736,8 @@ def write_atom(
     else:
         return WriteResult(ok=False, audit_id=audit_id,
                            error=f"Unknown mode: {mode}")
+    if mode in ("append", "replace"):
+        content = _stamp_verified_text(content, today) or content   # 改寫知識＝剛重新確認過；create 不蓋（Created-at 即驗證日）
 
     # ── Validate content ──
     err = validate_atom_content(content)

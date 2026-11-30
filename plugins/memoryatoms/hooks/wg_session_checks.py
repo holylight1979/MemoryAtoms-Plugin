@@ -42,9 +42,14 @@ def _detect_atom_conflicts(
 
     For each modified atom file, query vector search (score 0.60-0.95).
     Results in that range suggest semantically similar but different content — potential conflicts.
+    本機向量關著（wg_atoms_vector.local_vector_on：vector_search.client_vector，接了記憶伺服器的預設）→ 沒有本機服務可問，
+    回空、不打本機埠（寫卡當下的衝突偵測另走 tools/memory-conflict-detector.py，關著時問伺服器）。
     """
     vs_config = config.get("vector_search", {})
     if not vs_config.get("enabled", True):
+        return []
+    from wg_atoms_vector import local_vector_on   # 用到才載
+    if not local_vector_on(config, (state.get("session") or {}).get("cwd") or None):
         return []
 
     port = vector_service_port(config)

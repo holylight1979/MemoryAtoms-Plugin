@@ -55,6 +55,7 @@ def _apply_harvest(state: Dict[str, Any], session_id: str, input_data: Dict[str,
         "validated": sec["validated"], "items": sec["items"], "pending": sec["pending"],
         "retired_paths": sec["retired_paths"], "note": sec["note"],
     }, base_dir=WORKFLOW_DIR)
+    aec_reject_msgs.extend(sec.get("layer_mismatch") or [])   # 落點跟宣告不符：只提示，不影響 validated
     if sec["validated"]:
         # 本回合（規則 TURN_SINCE_USER_PROMPT，同伴訊息不另開回合）先 emit 的 AEC 報告：(d) 的記憶收錄帳
         # 已由收割核對過 → 用 (h) 重算 d_pending。(d)/(h) 共用 d_pending，整個 pop 會把 (h)「下一動＝寫 atom」一起放掉。

@@ -1,8 +1,8 @@
 """
 wg_atoms_iterate.py — 卡片自我迭代：封存分數、staging 目錄、依實際使用統計晉升或封存 atom（非自評）。
 
-誰叫它：SessionEnd 經 wg_atoms 呼叫。
-純搬移自 wg_atoms.py，函式本體未改；hooks/wg_atoms.py 仍 re-export 這裡的名稱。
+誰叫它：SessionEnd 經 wg_atoms 呼叫；hooks/wg_atoms.py 仍 re-export 這裡的名稱。
+晉升判定與套用等級的寫法在 lib/memory_server_logic.py（伺服器與本機共用的純邏輯），這裡只做讀檔、寫檔、記帳。
 """
 
 import math
@@ -66,9 +66,13 @@ def archive_score(acc: Dict[str, Any], today: datetime, decay_half_life: float,
 
 
 def _self_iterate_atoms(
-    state: Dict[str, Any], config: Dict[str, Any]
+    state: Dict[str, Any], config: Dict[str, Any], decide: bool = True
 ) -> Dict[str, Any]:
     """Atom decay scoring + 效用驅動 [臨]→[觀] auto-promotion.
+
+    decide=False：這台有記憶伺服器（RemoteServer），伺服器是唯一晉升者與折票者——
+    封存分數、選擇性遺忘、衰減、降級候選、晉升 heartbeat 照跑（heartbeat 記 decided_by=server），
+    只跳過「判晉升並改卡」與「折票」兩段。
 
     Runs at SessionEnd. Scans all atom files, calculates health scores,
     auto-promotes [臨] items in mature atoms, reports archive/demote candidates.
@@ -99,13 +103,14 @@ def _self_iterate_atoms(
                "demote_candidates": [], "scanned": 0}
     today = datetime.now()
 
-    # 明確「有用/誤導」票：先把別機／別人的票套進本機 sidecar，再進掃描（fail-open）
-    try:
-        from lib.atom_feedback import fold_votes
-        _cwd = ((state or {}).get("session") or {}).get("cwd") or None
-        results["votes_folded"] = fold_votes(cwd=Path(_cwd) if _cwd else None)
-    except Exception as e:  # noqa: BLE001 — 輔助步驟不得中斷 SessionEnd
-        print(f"[atom_feedback] fold failed: {e}", file=sys.stderr)
+    # 明確「有用/誤導」票：先把別機／別人的票套進本機 sidecar，再進掃描（fail-open）；有伺服器時由伺服器折
+    if decide:
+        try:
+            from lib.atom_feedback import fold_votes
+            _cwd = ((state or {}).get("session") or {}).get("cwd") or None
+            results["votes_folded"] = fold_votes(cwd=Path(_cwd) if _cwd else None)
+        except Exception as e:  # noqa: BLE001 — 輔助步驟不得中斷 SessionEnd
+            print(f"[atom_feedback] fold failed: {e}", file=sys.stderr)
 
     # V5+: 全域 atom 搜尋（memory + _AIDocs/Failures/）統一委派 lib.atom_locations。
     # 判定走 is_atom_file（同 MEMORY.md/_*/SPEC_* skip）+ failures stems 過濾參考文件。
@@ -127,9 +132,9 @@ def _self_iterate_atoms(
         try:
             from lib.atom_access import (
                 read_access, decay_usefulness,
-                usefulness_stats, usefulness_promote_eligible,
-                usefulness_demote_candidate,
+                usefulness_stats, usefulness_demote_candidate,
             )
+            from lib import memory_server_logic as msl
             acc = read_access(md_file)
             # Step 6 慢衰減（SessionEnd）：把 (α,β) 往 prior 拉，回填衰減後值供晉升判定
             try:
@@ -141,7 +146,7 @@ def _self_iterate_atoms(
         except (ImportError, OSError):
             acc = {}
             usefulness_stats = None  # type: ignore
-            usefulness_promote_eligible = None  # type: ignore
+            msl = None  # type: ignore
             usefulness_demote_candidate = None  # type: ignore
         u_stats = usefulness_stats(acc, z=wilson_z) if usefulness_stats else {"n": 0}
         has_use_evidence = u_stats.get("n", 0) > 0
@@ -163,12 +168,17 @@ def _self_iterate_atoms(
             })
 
         # 晉升只看效用 Wilson 下界（升≥promote_lb 且 n≥min_n）；Confirmations、ReadHits 都不參與。
+        # 判定走共用純邏輯 memory_server_logic.decide_promotions（與 lib.atom_access.usefulness_promote_eligible 同式）；
         # py↔js 鏡像：tools/workflow-guardian-mcp/lib/atom-tools.js toolAtomPromote 的效用門檻。
-        util_eligible = bool(
-            usefulness_promote_eligible
-            and usefulness_promote_eligible(
-                acc, promote_lb=promote_lb, min_n=min_n, z=wilson_z)
-        )
+        util_eligible = False
+        if decide and msl is not None:
+            card_key = str(md_file)   # 本機一次判一張，鍵只在這次呼叫內用
+            decided = msl.decide_promotions(
+                {card_key: msl.stored_to_counts(acc.get("useful_hits"), acc.get("used_fail"))},
+                {card_key: msl.card_level(text)},
+                {"promote_lb": promote_lb, "min_n": min_n, "wilson_z": wilson_z},
+            )
+            util_eligible = bool(decided) and decided[0]["to"] == msl.LEVEL_OBSERVED
         promote_method = "usefulness"
         # INV-PROMOTION-GATE-ON-SCAN-FACE：未確認 auto-capture 碎片不得自動晉升（與 realm sweep
         # 路徑 _sweep_realm_auto_migrate:1768 同源規則：碎片是未經人確認的 [臨] 萃取，效用
@@ -176,34 +186,12 @@ def _self_iterate_atoms(
         # 該過濾原僅在 realm sweep，晉升掃描面缺，故碎片曾被算晉升。手動 atom_promote（js）為
         # 人工確認路徑、不受此限。
         if util_eligible and not _autocapture_unconfirmed_from_text(text):
-            lines = text.split("\n")
-            promoted_in_file = []
-            changed = False
-            for i, line in enumerate(lines):
-                if re.match(r"^- \[臨\]", line):
-                    lines[i] = line.replace("- [臨]", "- [觀]", 1)
-                    desc = line.split("[臨]", 1)[-1].strip()[:60]
-                    promoted_in_file.append(desc)
-                    changed = True
-
-            if changed:
-                prefixes = set()
-                for L in lines:
-                    pm = re.match(r"^- \[([臨觀固])\]", L)
-                    if pm:
-                        prefixes.add(pm.group(1))
-                header_promoted = False
-                if prefixes == {"觀"}:
-                    for i, line in enumerate(lines):
-                        hm = re.match(r"^(- Confidence:\s*)\[臨\]\s*$", line)
-                        if hm:
-                            lines[i] = f"{hm.group(1)}[觀]"
-                            header_promoted = True
-                            break
-
+            # 先改知識行、全部同級後才改檔頭（純邏輯；客端照回信套用等級也走同一支）
+            new_text, promoted_in_file, header_promoted = msl.apply_level(text, msl.LEVEL_OBSERVED)
+            if promoted_in_file:
                 tmp = md_file.with_suffix(".tmp")
                 try:
-                    tmp.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+                    tmp.write_text(new_text, encoding="utf-8", newline="\n")
                     tmp.replace(md_file)
                 except OSError:
                     try:
@@ -296,6 +284,9 @@ def _self_iterate_atoms(
 
     # 無晉升事件的掃描也要留活性證據，週健檢才能分辨「無事件」與「管線停擺」
     if not results["promoted"]:
-        log_promotion_heartbeat(scanned=results["scanned"])
+        if decide:
+            log_promotion_heartbeat(scanned=results["scanned"])
+        else:
+            log_promotion_heartbeat(scanned=results["scanned"], decided_by="server")
 
     return results

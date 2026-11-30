@@ -59,7 +59,7 @@ _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\[(?:固|觀|臨)\]\s*)?")
 _BOLD_RE = re.compile(r"^\*\*(.+?)\*\*")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 _SHORT_HEAD_RE = re.compile(r"^(.{1,12}?)[：:]")   # 非粗體行只認「短標籤：」（≤12 字），整句不算段落名
-_DEPENDS_PATH_RE = re.compile(r"path:\s*([^,\n]+)")
+_DEPENDS_PATH_RE = re.compile(r"(?:path|exists):\s*([^,\n]+)")
 
 
 def section_headings(content: str) -> List[str]:
@@ -126,7 +126,7 @@ def missing_labels(missing: Iterable[str]) -> List[str]:
 
 
 def depends_paths(depends: Optional[Iterable[str]]) -> List[str]:
-    """Depends 清單（`path:<絕對路徑>` 或純路徑）→ 路徑字串；空值回 []。"""
+    """Depends 清單（`path:<絕對路徑>`、`exists:<絕對路徑>` 或純路徑）→ 路徑字串；空值回 []。"""
     out: List[str] = []
     for d in depends or []:
         s = str(d or "").strip()

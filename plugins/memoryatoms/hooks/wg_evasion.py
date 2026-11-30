@@ -198,6 +198,55 @@ def claims_completion(text: str) -> bool:
                for s in _COMPLETION_SENTENCE_SPLIT_RE.split(tail))
 
 
+# ── 卡片效用結算專用的完成判法（claims_outcome_done）──────────────────────────────
+# 只給 stop_usefulness 判「這回合成功了沒」用；收尾閘、收割閘等照舊用 claims_completion（共用詞表放寬會讓那些閘多擋）。
+# 實機量最近 30 場：模型收尾常寫「修好了」「已推上」「全綠」「已改成…」，共用詞表一個都不認；共用詞表的「完成／收尾／完工」
+# 又常是名詞或將來式（完成條件、收尾時、完工後、宣告階段完工），不是在宣告做完。
+# 補的完成說法：做事動詞＋好／掉／完了、「已＋交付動作」、測試或檢查通過、驗過了；前一字是否定（沒、未、不）的不算
+_OUTCOME_DONE_RE = lazy_re(
+    r"(?<![沒未不])(?:修|改|弄|做|寫|建|設|裝|收|處理|搞|調|補|接|換|清|刪|搬|排|整理)(?:好|掉|完|乾淨)了(?!嗎)"
+    r"|(?<![沒未不])已(?:經)?\s*(?:推上|推到|推送|push|提交|commit|上版|上\s*(?:SVN|git)|合併|合進|修正|修好|修掉|改好|改成|改用|改為"
+    r"|部署|發布|發佈|上線|重建|建好|設好|刪掉|刪除|移除|清掉|同步|回信|寄出|送出|搬到|補上|補進|寫進|存下|記下)(?!的)"
+    r"|(?<![沒未不])(?:全|都)(?:綠|過了(?!嗎)|通過)|全部(?:通過|過了(?!嗎)|綠)"
+    r"|(?:測試|檢查|驗證|自測|總檢)(?:(?![沒未不])[^，。！？\n]){0,12}(?:通過|過了(?!嗎)|都過|全過|全綠)"
+    r"|\b[A-Z][A-Z0-9_]*_CHECK\s+PASS\b"
+    r"|(?<![沒未不])(?:驗|測|跑)過了(?!嗎)|推上去了(?!嗎)",
+    re.IGNORECASE)
+# 完成詞的名詞與將來式用法：比對前先從句子裡拿掉（「收尾的知識盤點做完了」拿掉「收尾的」後照樣算宣告；
+# 「要等／才能…」到逗號為止都是將來的事）
+_OUTCOME_NOT_CLAIM_RE = lazy_re(
+    r"(?:完成|完工|收尾|做完|結案)(?:後|之後|前|時|條件|詞|標準|度|要)"
+    r"|(?:宣告|等到?|待|直到|才算)[^，。！？\n]{0,8}?(?:完成|完工|收尾|結案)"
+    r"|(?:要等|才能|才會|等到|直到)[^，。！？\n]*"
+    r"|收尾(?:的|閘|檢核|盤點|語)|立刻完成|\b[A-Z][A-Z0-9_]*\s+DONE\b")
+# 這則之後工作還在跑（子代理、背景量測還沒交回）：整則不算成功，同 _COMPLETION_PENDING_RE 的整則語意
+_OUTCOME_PENDING_RE = lazy_re(
+    r"(?:仍在|還在|正在)\s*(?:跑|修|做|改|處理|進行|執行|測|寫|查|背景)"
+    r"|(?:交回|回來|跑完|交件)(?:後|之後)?\s*(?:我|再)|做到一半")
+
+# 只做了一部分（「已修掉 3 個，剩 2 個」）：那一句不算
+_OUTCOME_PARTIAL_RE = lazy_re(r"(?:還)?剩(?:下|餘)?\s*\d|只做了|做到一半")
+
+
+def claims_outcome_done(text: str) -> bool:
+    """卡片效用結算用的完成宣告：共用的 claims_completion 判法（整則仍在等→不算；逐句、該句有排除詞就不算），
+    另認 _OUTCOME_DONE_RE 的完成說法、拿掉完成詞的名詞與將來式用法、引號內轉述不算、只做了一部分的那句不算、
+    還有工作在跑的整則不算。
+    偏 false-negative：判不準寧可回 False（unknown 不動卡片分數）。"""
+    if not text:
+        return False
+    tail = strip_quoted_spans(text[-2000:])
+    if _COMPLETION_PENDING_RE.search(tail) or _OUTCOME_PENDING_RE.search(tail):
+        return False
+    for s in _COMPLETION_SENTENCE_SPLIT_RE.split(tail):
+        if _COMPLETION_EXCLUDE_RE.search(s) or _OUTCOME_PARTIAL_RE.search(s):
+            continue
+        bare = _OUTCOME_NOT_CLAIM_RE.sub(" ", s)
+        if _COMPLETION_CLAIM_RE.search(bare) or _OUTCOME_DONE_RE.search(bare):
+            return True
+    return False
+
+
 _QUOTED_SPAN_RE = lazy_re(r"「[^「」]{0,200}」|『[^『』]{0,200}』|`[^`\n]{0,200}`|\"[^\"\n]{0,200}\"|“[^“”\n]{0,200}”")
 
 
@@ -1131,6 +1180,13 @@ def flush_outcome_stats(
             "unknown": unknown,
             "total": total,
             "ratio": round(ratio, 4),
+            # 沒宣告完成、靠產出（改檔或綠測）判成功的回合數，是 success 的子集；看弱訊號佔多少
+            "success_weak": int(stats.get("success_weak", 0)),
+            # 成敗不明、但有卡確定被用到而送了半次（usefulness.unknown_used_weight）的回合數，是 unknown 的子集
+            "success_half": int(stats.get("success_half", 0)),
+            # 有注入卡的回合裡，用了沒照 AI 自報結算的、退回字詞重疊猜的各幾回合（hooks/handlers/stop_usefulness.py 記）
+            "self_report": int(stats.get("self_report", 0)),
+            "heuristic": int(stats.get("heuristic", 0)),
         }
         entries.append(entry)
         entries = entries[-50:]  # 滾動保留最近 50 session

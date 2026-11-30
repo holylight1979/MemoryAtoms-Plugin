@@ -26,7 +26,7 @@ from wg_extraction import _is_lease_valid  # noqa: F401
 from wg_hook_timing import lap as _hook_lap
 from wg_evasion import is_test_command, aec_severity, crosscheck_aec_severity, _aec_blank, aec_pending_items
 from wg_extraction import is_plan_filename
-from wg_harvest import parse_receipt, record_atom_op, validated_this_turn, is_error_response
+from wg_harvest import parse_receipt, record_atom_op, validated_this_turn, is_error_response, _response_text
 from wg_lazy_re import lazy_func, lazy_module
 # 寫碼守門的模組第一次用到才載（HOOK_IMPORT_ON_USE）：守門關、或這次工具結果走不到那段記帳，就一行都不載
 chain_store = lazy_module("chain_store")    # 連鎖斷路器的帳（lib/；判定在 hooks/wg_chain.py）：工具後記 AI 動作
@@ -705,14 +705,36 @@ def _record_atom_receipt(run: _PostRun) -> None:
     # atom 工具成功時結果最後一行 `receipt: {json}`（失敗呼叫沒有 receipt → 不記）。
     # 入帳 state["atom_ops"][sid]，收割回報用它逐項核對（exists()/全域 resolver 驗不出
     # 專案層 atom、append 是否真發生、索引是否成功；receipt 可以）。
-    receipt = parse_receipt(input_data.get("tool_response"))
-    if receipt:
-        record_atom_op(state, session_id, int(state.get("turn_seq", 0)), receipt)
-        run.dirty = True
-        if tool_name.endswith("atom_write"):
-            # 來源自動填：剛建／改的 atom 補 Source／Quote（失敗只記 log，不阻斷）
-            from wg_provenance import autofill_from_receipt
-            autofill_from_receipt(receipt, input_data, state)
+    # atom_write 的 items 批次一張卡一行 receipt：逐行各入帳一次（單張只有一行，行為同前）。
+    for line in _response_text(input_data.get("tool_response")).splitlines():
+        receipt = parse_receipt(line)
+        if receipt:
+            _record_one_receipt(run, receipt)
+
+
+def _record_one_receipt(run: _PostRun, receipt: dict) -> None:
+    """一張收據入帳；atom_write 再補來源。"""
+    state, session_id, input_data, tool_name = run.state, run.session_id, run.input_data, run.tool_name
+    record_atom_op(state, session_id, int(state.get("turn_seq", 0)), receipt)
+    run.dirty = True
+    if not tool_name.endswith("atom_write"):
+        return
+    # 來源自動填：剛建／改的 atom 補 Source／Quote（失敗只記 log，不阻斷）
+    from wg_provenance import autofill_from_receipt
+    res = autofill_from_receipt(receipt, input_data, state)
+    skipped = (res or {}).get("quote_skipped") or ""
+    if not skipped:
+        return
+    # 沒填 Quote 的原因落地（失敗不阻斷）：guard log＋stderr 一行；成功回填不印
+    try:
+        from wg_core import append_guard_log
+        apath = receipt.get("path") or ""
+        append_guard_log("provenance", {"event": "quote_skipped", "reason": skipped,
+                                        "path": apath, "atom": receipt.get("atom") or ""})
+        print(f"[provenance] quote skipped: {skipped} ({receipt.get('atom') or Path(apath).stem})",
+              file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _record_harvest_report(run: _PostRun) -> None:

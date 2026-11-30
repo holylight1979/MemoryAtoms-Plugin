@@ -191,3 +191,77 @@ class SessionBudgetTracker:
     def is_exceeded(self) -> bool:
         """Return True if budget is fully consumed."""
         return self._spent >= self._budget
+
+
+# ─── 使用者決策萃取的純邏輯（記憶伺服器端的萃取用）──────────
+# 判準與 hooks/user-extract-worker.py 的 L2 段相同：同一份樣板 prompts/user-decision-l2.md、同樣的回覆解析、
+# 同樣的送 LLM 前過濾（一次性 session 指示、情緒＋決策混合句、情緒性承諾）。worker 目前各自留一份，之後改 import 這裡。
+
+try:
+    from .harness_text import session_directive_reason as _session_directive_reason
+except ImportError:  # 頂層模組載入
+    from harness_text import session_directive_reason as _session_directive_reason
+
+DECISION_PROMPT_PATH = _CODE_ROOT / "prompts" / "user-decision-l2.md"
+DECISION_MIN_CONF = 0.92     # 今天 worker 直接寫卡的門檻
+DECISION_REVIEW_CONF = 0.70  # 今天 worker 進人工待審檔的下限（DECISION_REVIEW_CONF–DECISION_MIN_CONF 進待審、以下丟）
+
+_EMOTION_WORDS = re.compile(
+    r"爛|煩|累|氣|怒|恨|靠|幹|媽的|操|哭|崩潰|受不了|厭|無奈|沮喪|焦慮|"
+    r"frustrated|angry|annoyed|hate|sick of|tired of|ugh|damn|shit|fuck",
+    re.IGNORECASE,
+)
+_DECISION_SIGNAL_WORDS = re.compile(
+    r"記住|永遠|從此|以後都要|禁止|一律|統一|決定|規定|約定|改用|不要再|固定|"
+    r"remember|always|never|from now on|must|prefer|switch to|stop using",
+    re.IGNORECASE,
+)
+_EMOTIONAL_COMMITMENT = re.compile(
+    r"絕不|再也不|一律不|永遠不|never again|absolutely never",
+    re.IGNORECASE,
+)
+
+
+def decision_skip_reason(text: str):
+    """送 LLM 前就判定「不寫卡」的原因；None＝要送 LLM 判。
+    session-directive(...)：整則都是一次性派工樣板；mixed：情緒＋決策詞混在一起；emotional：情緒性承諾（今天 worker 冷卻後也不寫）。"""
+    directive = _session_directive_reason(text)
+    if directive:
+        return f"session-directive({directive})"
+    if _EMOTION_WORDS.search(text) and _DECISION_SIGNAL_WORDS.search(text):
+        return "mixed"
+    if _EMOTIONAL_COMMITMENT.search(text) and _EMOTION_WORDS.search(text):
+        return "emotional"
+    return None
+
+
+def decision_prompt(user_prompt: str, assistant_last: str = "") -> str:
+    """組決策萃取 prompt（樣板檔最後一個 fenced block）。樣板讀不到丟 OSError，由呼叫端決定（不默默回空）。"""
+    raw = DECISION_PROMPT_PATH.read_text(encoding="utf-8")
+    blocks = re.findall(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
+    template = blocks[-1] if blocks else raw
+    template = template.replace("{{user_prompt}}", user_prompt)
+    return template.replace("{{assistant_last_600_chars}}", assistant_last or "（無）")
+
+
+def parse_decision_response(raw: str):
+    """解析決策萃取回覆成 dict（容忍 code fence、前後雜字）；讀不出回 None。"""
+    if not raw:
+        return None
+    raw = re.sub(r'^```(?:json)?\s*\n?', '', raw.strip())
+    raw = re.sub(r'\n?```\s*$', '', raw).strip()
+    try:
+        match = re.search(r'\{[^}]*\}', raw, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+    except (json.JSONDecodeError, ValueError):
+        pass
+    items = _parse_llm_response(raw)
+    return items[0] if items else None
+
+
+def decision_slug(statement: str) -> str:
+    """決策陳述 → 卡名（前 40 字，留英數、CJK、連字號）。"""
+    slug = re.sub(r'[^\w\u4e00-\u9fff-]', '-', statement[:40])
+    slug = re.sub(r'-+', '-', slug).strip('-').lower()
+    return slug or "auto-decision"

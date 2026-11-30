@@ -19,7 +19,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 _CODE_ROOT = Path(__file__).resolve().parent.parent   # 程式碼根
 for _p in (_CODE_ROOT, _CODE_ROOT / "tools"):  # lib.* + ollama_client 都要可 import
@@ -85,19 +85,24 @@ def _build_prompt(name: str, triggers: List[str], content_excerpt: str,
 
 def llm_classify_realm(name: str, triggers: Optional[List[str]] = None,
                        content_excerpt: str = "", existing_paths: Optional[List[str]] = None,
-                       config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       config: Optional[Dict[str, Any]] = None, *,
+                       generate: Optional[Callable[..., str]] = None) -> Dict[str, Any]:
     """喚 LLM 判 realm + 階層 domain。回 {realm, domain_path, confidence, terms, reason}。
 
     realm="error"（基礎設施失敗）→ caller defer；其餘見模組 docstring。
     domain_path 於 realm=local 時已過 normalize_domain_path（canon 對既有樹 snap）。
+    generate：換掉呼叫模型的那一步（形狀同 OllamaClient.generate(prompt, timeout=, format=) → 回覆文字，失敗丟例外）；
+    不給＝本地 get_client()。記憶伺服器端傳它自己的大模型路由進來。
     """
     triggers = list(triggers or [])
     existing_paths = list(existing_paths or [])
     prompt = _build_prompt(name, triggers, content_excerpt, existing_paths)
 
     try:
-        from ollama_client import get_client
-        raw = get_client().generate(prompt, timeout=60, format="json")
+        if generate is None:
+            from ollama_client import get_client
+            generate = get_client().generate
+        raw = generate(prompt, timeout=60, format="json")
     except Exception as e:  # 連不到 backend / 模型錯誤 → 基礎設施失敗
         return {"realm": "error", "domain_path": None, "confidence": 0.0,
                 "terms": [], "reason": t("cli.realm_llm_classify.llm_unavailable", error=str(e)[:120])}

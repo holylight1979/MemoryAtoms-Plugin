@@ -23,10 +23,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from wg_core import _now_iso, local_cards_recalled_at, WORKFLOW_DIR, user_typed_prompts
+from wg_core import _now_iso, local_cards_recalled_at, MEMORY_DIR, WORKFLOW_DIR, org_memory_root, user_typed_prompts
 from wg_evasion import claims_completion, _DISMISS_RE, _COMPLETION_EXCLUDE_RE
 from wg_extraction import _is_pid_alive
 from wg_lazy_re import lazy_module
+from atom_spec import PERSONAL_DIR_NAME, SHARED_DIR_NAME  # lib/：路由 shared／personal 就是卡落的子樹名
 import i18n  # lib/：給人看的提示走語言表
 
 _rr = lazy_module("wg_release_rules")   # 「同一個使用者回合」的判法（in_user_turn）；收割帳沒有本回合紀錄時用不到，第一次用到才載
@@ -48,7 +49,11 @@ _HARVEST_SOURCES = (
 _ITEM_SOURCES = ("correction", "mechanism", "external_fact", "decision", "atom_fix", "atom_retire")
 _ITEM_ACTIONS = ("created", "appended", "replaced", "superseded", "retired", "skip")
 # 萃取路由（與 harvest.js ROUTES 同一份）：皆選填；part_doc 必帶 part；candidate_global 不得帶專案名（先 scrub）
-_ITEM_ROUTES = ("part_doc", "global", "org", "local", "shared", "candidate_global")
+_ITEM_ROUTES = ("part_doc", "global", "org", "local", SHARED_DIR_NAME, "candidate_global", PERSONAL_DIR_NAME)
+# 宣告的 route 對應卡該落的層（part_doc 的卡落哪層不由 route 決定，不比）；沒帶 route 改比 item 的 scope 欄
+_ROUTE_LAYER = {"global": "global", "org": "org", "local": "local", "shared": "shared",
+                "candidate_global": "shared", "personal": "personal"}
+_LAYER_CHECKED_ACTIONS = ("created", "appended", "replaced")
 
 
 # ─── config ──────────────────────────────────────────────────────
@@ -279,6 +284,52 @@ def _item_satisfied(item: Dict[str, Any], receipts: List[Dict[str, Any]]) -> Opt
     return i18n.t("hook.wg_harvest.unknown_action", atom=atom, action=repr(action))
 
 
+def receipt_layer(path: Any, org_root: Optional[Path]) -> Optional[str]:
+    """卡的實際路徑 → 落在哪一層：global／local／personal（根層）、org、shared／role／personal（專案層）；認不出回 None。"""
+    p = _norm_path(path)
+    mem = _norm_path(MEMORY_DIR) + "/"
+    if p.startswith(mem):
+        rest = p[len(mem):]
+        if rest.startswith("personal/"):
+            return "personal"
+        if rest.startswith("_local/"):
+            return "local"
+        return "global"
+    if org_root is not None and p.startswith(_norm_path(org_root) + "/"):
+        return "org"
+    marker = "/.claude/memory/"
+    if marker not in p:
+        return None
+    rest = p.split(marker, 1)[1]
+    if rest.startswith("personal/"):
+        return "personal"
+    if rest.startswith("roles/"):
+        return "role"
+    return "shared"
+
+
+# 宣告層與實際層不同字但算相符：(宣告, 實際)。global 的卡帶 realm=local 落 _local/ 是同一層的子區（只在 ~/.claude 內用）。
+_LAYER_COMPATIBLE = {("global", "local")}
+
+
+def layer_mismatches(items: List[Dict[str, Any]], receipts: List[Dict[str, Any]]) -> List[str]:
+    """宣告的 route（沒帶就看 scope）跟 receipt 路徑實際落的層不符 → 每項一行提示（只提示，不擋）。"""
+    receipt_paths = {_norm_path(r.get("path")) for r in receipts if r.get("path")}
+    checked = [it for it in items if it.get("action") in _LAYER_CHECKED_ACTIONS]
+    org_root = org_memory_root() if checked else None   # 只問一次；沒有寫卡項就不問
+    lines: List[str] = []
+    for it in checked:
+        declared = _ROUTE_LAYER.get(str(it.get("route") or "")) or str(it.get("scope") or "")
+        path = _norm_path(it.get("path"))
+        if not declared or path not in receipt_paths:
+            continue
+        actual = receipt_layer(path, org_root)
+        if actual is not None and actual != declared and (declared, actual) not in _LAYER_COMPATIBLE:
+            lines.append(i18n.t("hook.wg_harvest.layer_mismatch", atom=it.get("atom", ""),
+                                declared=declared, actual=actual, path=it.get("path", "")))
+    return lines
+
+
 def validate_items(items: Any, receipts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
     """items（list 或 JSON 字串）先驗必要欄位、再逐項對 receipt → (正規化 items, pending 原因列)。
     pending 空＝validated；任一項欄位不合格即整份不 validated。"""
@@ -336,6 +387,7 @@ def apply_report(
         "pending": pending,
         "validated": not pending,
         "retired_paths": retired_paths,
+        "layer_mismatch": layer_mismatches(norm_items, receipts),
         "note": str(note or "")[:300],
         "at": _now_iso(),
         "last_valid_harvest_turn": prev.get("last_valid_harvest_turn"),

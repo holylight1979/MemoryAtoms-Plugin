@@ -61,6 +61,7 @@ from .atom_io import (
     GLOBAL_MEMORY_DIR,
 )
 from . import i18n
+from .memory_server_logic import use_delta
 
 # 本模組合法 source 名單 — atom_io.VALID_SOURCES 的超集（保證任何 atom_io 寫入端皆可呼叫）
 ACCESS_VALID_SOURCES = frozenset({
@@ -76,6 +77,7 @@ ACCESS_VALID_SOURCES = frozenset({
     "tool:atom-set-realm",       # V5+ Realm 維度：core⇄local 搬移（sidecar 隨 .md 原子搬）
     "tool:atom-categorize",      # 核心層批次歸類搬遷（sidecar 隨 .md 原子搬）
     "tool:memory-audit",         # restore_atom 計數歸零
+    "server:promote",            # 客端照記憶伺服器回信套 [固]：access.json 記晉升日期（lib/server_proxy.py）
     "tool:migrate",              # 一次性遷移
     "tool:atom-health-check",    # 健康診斷 / 反向參照修補
     "tool:sync-atom-index",
@@ -465,7 +467,7 @@ def write_access_field(
 
 
 def record_usefulness(
-    atom_path: Path, *, used: bool, success: Optional[bool], source: str,
+    atom_path: Path, *, used: bool, success: Optional[bool], source: str, weight: float = 1.0,
 ) -> tuple[float, float]:
     """記錄一次注入→使用→結果的歸因，更新 (useful_hits=α, used_fail=β)。
 
@@ -474,6 +476,7 @@ def record_usefulness(
       - used=True, success=None → no-op（outcome=unknown，無決定性訊號）
       - used=True, success=True → α += 1（被用且成功）
       - used=True, success=False → β += 1（被用但失敗）
+      weight：加的量不是 1 而是 weight（回合成敗不明但確定用到＝半次）；算法在 lib/memory_server_logic.use_delta。
 
     回傳更新後 (α, β)。no-op 時回現值、不寫檔。走 _write_raw funnel + audit。
     """
@@ -490,12 +493,10 @@ def record_usefulness(
                used=bool(used), success=("unknown" if success is None else bool(success)))
         return alpha, beta
 
-    if success:
-        alpha += 1
-        field = "useful_hits"
-    else:
-        beta += 1
-        field = "used_fail"
+    d_alpha, d_beta = use_delta(bool(success), weight)
+    alpha += d_alpha
+    beta += d_beta
+    field = "useful_hits" if success else "used_fail"
     raw["useful_hits"] = _coerce_num(alpha)
     raw["used_fail"] = _coerce_num(beta)
     raw["last_used"] = _today_str()
@@ -504,7 +505,7 @@ def record_usefulness(
     if not _write_raw(access_path, raw):
         _audit("usefulness_dropped", source, atom_path,
                field=field, reason="write_contention")
-        return alpha - (1 if success else 0), beta - (0 if success else 1)
+        return alpha - d_alpha, beta - d_beta
     _audit("usefulness_update", source, atom_path,
            field=field, alpha=raw["useful_hits"], beta=raw["used_fail"])
     return float(raw["useful_hits"]), float(raw["used_fail"])

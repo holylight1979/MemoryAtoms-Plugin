@@ -4,6 +4,7 @@ searcher.py — 語意搜尋引擎
 使用 LanceDB 進行向量搜尋。
 ranked_search() 以 intent-aware 多因子排序。
 V4: user/roles 參數 → 組 layer SQL clause 過濾可見性（SPEC §8.1）。
+vector_pairs() 用表裡已存的向量兩兩比對（不算查詢向量、不打 Ollama），給衝突偵測找候選對。
 """
 
 import json
@@ -11,7 +12,23 @@ import re
 from datetime import date
 from typing import Any, Dict, List, Optional
 
-from indexer import create_embedder, search_vectors
+import indexer
+from indexer import NoEmbedderError, OllamaEmbedder, create_embedder, search_vectors
+
+QUERY_EMBED_TIMEOUT_S = 3.0   # 同 config.py DEFAULTS["query_embed_timeout_s"]；呼叫端給的 config 沒這個鍵時用
+
+
+def _embed_query(embedder: Any, query: str, config: Dict[str, Any]) -> List[float]:
+    """搜尋這一句的查詢向量。走 Ollama 的用短逾時（query_embed_timeout_s，預設 3.0 秒，比 hook 等的 3.5 秒短）：
+    後端掛住而不是拒連時，失敗在這次查詢內就記進熔斷，下一句不再白等。
+    算不出來丟 NoEmbedderError：服務回 503，hook 照沒就緒退 BM25 並記一次 fallback（不再回空結果裝成「查過、沒命中」）。"""
+    if isinstance(embedder, OllamaEmbedder):
+        vecs = embedder.embed([query], timeout=float(config.get("query_embed_timeout_s", QUERY_EMBED_TIMEOUT_S)))
+    else:
+        vecs = embedder.embed([query])
+    if not vecs or not vecs[0]:
+        raise NoEmbedderError("query embedding failed (backend timed out or unavailable)")
+    return vecs
 
 
 # ─── V4 Layer Filter ─────────────────────────────────────────────────────────
@@ -177,8 +194,11 @@ def search(
     user: Optional[str] = None,
     roles: Optional[List[str]] = None,
     layers: Optional[List[str]] = None,
+    strict: bool = False,
 ) -> List[Dict[str, Any]]:
     """Semantic search across indexed atoms.
+
+    strict：True 時向量庫查詢出錯往上丟（POST /search 用，讓記憶伺服器回 vector_error）；預設吞掉回空。
 
     Returns list of results sorted by score (descending):
     [{"atom_name", "title", "section", "text", "score", "confidence", "file_path", "layer", "line_number"}, ...]
@@ -193,9 +213,7 @@ def search(
         embedder = create_embedder(config)
 
     # Embed query
-    query_vec = embedder.embed([query])
-    if not query_vec or not query_vec[0]:
-        return []
+    query_vec = _embed_query(embedder, query, config)
 
     # 明確 layers 清單 > V4 role-based clause > layer_filter
     layer_clause = _build_layers_clause(layers) or _build_v4_layer_clause(user, roles)
@@ -207,6 +225,7 @@ def search(
         top_k=top_k * 3,  # Fetch more for dedup
         layer_filter=layer_filter,
         layer_clause=layer_clause,
+        raise_errors=strict,
     )
 
     if not raw_results:
@@ -277,9 +296,7 @@ def ranked_search(
     if embedder is None:
         embedder = create_embedder(config)
 
-    query_vec = embedder.embed([query])
-    if not query_vec or not query_vec[0]:
-        return []
+    query_vec = _embed_query(embedder, query, config)
 
     # 明確 layers 白名單（呼叫端可見性）> V4 role clause
     layer_clause = _build_layers_clause(layers) or _build_v4_layer_clause(user, roles)
@@ -370,9 +387,7 @@ def ranked_search_sections(
     if embedder is None:
         embedder = create_embedder(config)
 
-    query_vec = embedder.embed([query])
-    if not query_vec or not query_vec[0]:
-        return []
+    query_vec = _embed_query(embedder, query, config)
 
     layer_clause = _build_layers_clause(layers) or _build_v4_layer_clause(user, roles)
 
@@ -460,9 +475,7 @@ def search_raw(
     if embedder is None:
         embedder = create_embedder(config)
 
-    query_vec = embedder.embed([query])
-    if not query_vec or not query_vec[0]:
-        return []
+    query_vec = _embed_query(embedder, query, config)
 
     raw_results = search_vectors(query_vec[0], top_k=top_k)
 
@@ -485,6 +498,110 @@ def search_raw(
         })
 
     return hits
+
+
+# ─── 已存向量兩兩比對 ─────────────────────────────────────────────────────────
+
+PAIR_SIDE_FIELDS = ("atom_name", "layer", "text", "confidence")
+PAIRS_BLOCK_ROWS = 1024   # 一次拿多少列跟全表算相似度（區塊列數 × 列數 的 float32 矩陣）；改這個數字矩陣乘法的捨入跟著變，分數末位會動
+PAIRS_SELECT_ROWS = 128   # 區塊裡每次挑幾列的「最像的 k 列」：每列只看自己那一列，切多細結果都一樣，只是工作區小
+
+
+def _pair_side(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {f: row.get(f, "") for f in PAIR_SIDE_FIELDS}
+
+
+def _side_key(side: Dict[str, Any]) -> tuple:
+    return (side["layer"], side["atom_name"], side["text"])
+
+
+def pairs_from_vectors(rows: List[Dict[str, Any]], vectors: Any, top_k: int = 2,
+                       min_score: float = 0.75, max_score: float = 0.95) -> List[Dict[str, Any]]:
+    """rows[i] 的向量是 vectors[i]（numpy 二維陣列）。每一列在「別張卡」（atom_name 或 layer 不同）的列裡取餘弦相似度最高的
+    top_k 列，再只留分數在 [min_score, max_score] 的；同一張卡的列不佔名額。a／b 依 (layer, atom_name, text) 排序、同一對只留一筆。
+    回 [{a, b, score}]，依分數高到低（同分依 a、b 排）。"""
+    import numpy as np
+
+    if len(rows) < 2 or top_k <= 0:
+        return []
+    mat = np.array(vectors, dtype=np.float32)            # 自己的一份：下一步就地正規化，不動呼叫端的陣列
+    _normalize_rows(mat)
+    return _pairs_from_unit_vectors(rows, mat, top_k, min_score, max_score)
+
+
+def _normalize_rows(mat: Any) -> None:
+    """就地把每列除以自己的長度（零向量照舊：相似度全 0，不會進區間）。"""
+    import numpy as np
+
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    np.divide(mat, np.where(norms == 0, 1.0, norms), out=mat)
+
+
+def _pairs_from_unit_vectors(rows: List[Dict[str, Any]], mat: Any, top_k: int,
+                             min_score: float, max_score: float) -> List[Dict[str, Any]]:
+    """pairs_from_vectors 的本體：mat 已逐列正規化（float32 二維陣列）。"""
+    import numpy as np
+
+    n = len(rows)
+    card_of: Dict[tuple, int] = {}
+    card_ids = np.array([card_of.setdefault((r.get("layer", ""), r.get("atom_name", "")), len(card_of)) for r in rows])
+    k = min(top_k, n - 1)
+    sides = [_pair_side(r) for r in rows]
+    best: Dict[tuple, Dict[str, Any]] = {}
+    for start in range(0, n, PAIRS_BLOCK_ROWS):
+        stop = min(start + PAIRS_BLOCK_ROWS, n)
+        sims = mat[start:stop] @ mat.T                    # (區塊列數, n)
+        sims[card_ids[start:stop, None] == card_ids[None, :]] = -np.inf   # 同一張卡（含自己）不算
+        for sub in range(start, stop, PAIRS_SELECT_ROWS):
+            part = sims[sub - start:sub - start + PAIRS_SELECT_ROWS]
+            top = np.argpartition(-part, k - 1, axis=1)[:, :k]
+            local_rows = np.repeat(np.arange(len(part)), k)   # 攤平成一列一個 (小段內列, 最像的那列)
+            cols = top.ravel()
+            scores = part[local_rows, cols].astype(np.float64)   # 跟門檻用雙精度比（同舊寫法 float(...)）
+            in_window = (scores >= min_score) & (scores <= max_score)
+            _keep_best(best, sub, sides, local_rows[in_window], cols[in_window], scores[in_window])
+        del sims
+    return sorted(best.values(), key=lambda p: (-p["score"], _side_key(p["a"]), _side_key(p["b"])))
+
+
+def _keep_best(best: Dict[tuple, Dict[str, Any]], first_row: int, sides: List[Dict[str, Any]],
+               local_rows: Any, cols: Any, scores: Any) -> None:
+    """把一小段的候選對併進 best：a／b 照 _side_key 排，同一對留分數高的。"""
+    for local, j, score in zip(local_rows, cols, scores):
+        a, b = sorted((sides[first_row + int(local)], sides[int(j)]), key=_side_key)
+        key = (_side_key(a), _side_key(b))
+        if key not in best or float(score) > best[key]["score"]:
+            best[key] = {"a": a, "b": b, "score": round(float(score), 4)}
+
+
+def vector_pairs(top_k: int = 2, min_score: float = 0.75, max_score: float = 0.95) -> Dict[str, Any]:
+    """讀整張向量表（每列＝索引時的一個條目：卡裡一個頂層條列連同縮排子列，演化日誌以外的段落都有），
+    用已存的向量兩兩比對。回 {pairs, rows, elapsed_ms}。表打不開照丟例外（服務回 500，呼叫端不能當成沒有候選對）。"""
+    import time as _time
+    import numpy as np
+
+    t0 = _time.time()
+    table = indexer._get_db().open_table(indexer.TABLE_NAME)
+    count = table.count_rows()
+    # 整表向量只留一份：一批一批讀進預先開好的 float32 矩陣（之後就地正規化），不同時握著 arrow 整表與它的副本
+    reader = table.search().select(list(PAIR_SIDE_FIELDS) + ["vector"]).limit(max(1, count)).to_batches()
+    rows: List[Dict[str, Any]] = []
+    mat = None
+    for batch in reader:
+        block = batch.column("vector").flatten().to_numpy(zero_copy_only=False).reshape(batch.num_rows, -1)
+        if mat is None:
+            mat = np.empty((count, block.shape[1]), dtype=np.float32)
+        mat[len(rows):len(rows) + batch.num_rows] = block
+        rows.extend(batch.select(list(PAIR_SIDE_FIELDS)).to_pylist())
+    n = len(rows)
+    mat = mat[:n] if mat is not None else None
+    if n < 2 or top_k <= 0:
+        pairs: List[Dict[str, Any]] = []
+    else:
+        _normalize_rows(mat)
+        pairs = _pairs_from_unit_vectors(rows, mat, top_k, min_score, max_score)
+    del mat
+    return {"pairs": pairs, "rows": n, "elapsed_ms": int((_time.time() - t0) * 1000)}
 
 
 if __name__ == "__main__":

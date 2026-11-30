@@ -41,6 +41,8 @@
   ],
   "vector_search": {
     "enabled": true,
+    "_doc_client_vector": "Whether this machine runs local vectors (the local vector service plus the local vector store, about 600 MB per machine). \"auto\" = off when a memory server is configured (no local vector service, no local store; per-prompt semantic search, write-time dedupe and conflict detection ask the server instead, and fall back to triggers + BM25 when the server does not answer); on when no memory server is configured (same as before). true forces on, false forces off (with no server configured, off leaves only triggers + BM25).",
+    "client_vector": "auto",
     "embedding_backend": "ollama",
     "embedding_model": "qwen3-embedding",
     "fallback_backend": "sentence-transformers",
@@ -128,9 +130,15 @@
     "decay_lambda": 0.97,
     "distraction_enabled": true,
     "distraction_weight": 0.5,
+    "unknown_used_weight": 0,
+    "success_signals": false,
+    "_success_signals_doc": "Wider success signals for card-usefulness scoring. false (shipped; also when the key is missing): a turn counts as success only when its last message claims completion with the shared completion wording (the same check the stop gates use); with no failure signal and no such claim the outcome is unknown. true: completion is also recognised from the scoring-only wording in hooks/wg_evasion.py claims_outcome_done (Chinese phrasings such as 修好了 / 已推上 / 全綠), and a turn without a completion claim that edited files or ran tests green also counts as success (success_weak, counted in outcome_stats). Detection is in hooks/handlers/stop_usefulness.py.",
+    "_unknown_used_weight_doc": "When a turn's outcome is unknown (no completion claimed; with success_signals on, also nothing produced), there is no failure signal, but the card was definitely used: how many use/success counts to send (0-1; 0.5 = half a count; shipped 0 = off, an unknown outcome leaves the score unchanged as before). Detection is in hooks/handlers/stop_usefulness.py, the increment in lib/memory_server_logic.use_delta.",
     "embedding_tiebreak": true,
     "embed_timeout_s": 3.0,
     "embed_budget_s": 3.0,
+    "self_report": false,
+    "_self_report_doc": "Same-turn self-report: on turns that injected cards, one instruction line is added at the end of the injection block, and the AI writes [](# \"atoms: used: 1,3; unused: 2\") as the last line of its reply (numbers = the order the cards appear in the injection block; an empty-text link with a title is hidden by the interface; the older [atoms]: # (used: ...) form is still accepted). Stop reads that line as first-hand evidence of which cards were used, and falls back to the word-overlap guess only when it is missing. Shipped off (word-overlap guess only, as before). The format is in hooks/wg_atoms_selfreport.py.",
     "stability_gamma": 0.3,
     "unknown_watch": {
       "_doc": "Usefulness-attribution telemetry: SessionEnd records the unknown ratio of _detect_turn_outcome (to workflow/outcome_stats.jsonl); if it is above threshold for window consecutive sessions, the next SessionStart surfaces an advisory. This guards against the completion-phrase regex drifting away from the model's output habits, which would silently stall the alpha/beta promotion track. Sessions with fewer than min_turns turns are not counted.",
@@ -313,11 +321,33 @@
   },
   "aec": {
     "_doc_scan_report_gate": "false = not submitting the wrap-up checklist (anti_evasion_report) does not block the wrap-up; reports are still accepted (rule CLOSING_RITUAL_SWITCHES).",
-    "scan_report_gate": false
+    "scan_report_gate": false,
+    "tempfile_remind": {
+      "_doc": "At Stop, if temporary folders / worktrees / scratch repos created in this session are still there, remind once to delete them (rule TEMP_ARTIFACTS_LEFT_REMIND, never blocks). Shipped off; true = remind.",
+      "enabled": false
+    }
   },
   "atom_audit": {
     "_doc": "Card stance gate (stop.py AtomAudit: asks for a stance on cards that were injected only as a one-line pointer and never read). false = does not block the wrap-up (rule CLOSING_RITUAL_SWITCHES).",
     "enabled": false
+  },
+  "memory_root_layout": {
+    "_doc": "PreToolUse gate that denies creating a new entry directly under any memory root (global, organization or project memory) when the name is not on the allowlist in lib/memory_layout; entries that already exist are left alone and reported by the health checks. Runs only when the guard family is on. Shipped off; true = enforce.",
+    "enabled": false
+  },
+  "verify_header_gate": {
+    "_doc": "Verify-file header gate (hooks/wg_verify_header_gate.py, rule VERIFY_HEADER_GUARD; guard family): before git commit, a .py / .js newly added to version control in this commit whose path has a segment named verify (conftest.py, __init__.py and anything under cassettes / fixtures are exempt) must have, within its first 40 lines, a line \"Guards: <path>\" (or the zh-TW form) pointing at a file that exists in the repo; otherwise the commit is blocked (one-off scripts belong in the work root or memory/_staging). Existing files, modifications and deletions are not checked; fails open. Only checked when the repo being committed is the memory system's own code repo (including its worktrees), controlled by this key; other projects are not checked unless <repo root>/.claude/workflow/config.json sets {\"verify_header_gate\": {\"enabled\": true}}. Shipped off.",
+    "enabled": false
+  },
+  "temp_path_gate": {
+    "_doc": "Temp-path gate (hooks/wg_temp_path_gate.py, rule TEMP_PATH_OUTSIDE_WORKROOT; guard family): only four kinds of Bash / PowerShell actions are checked: (a) --basetemp and absolute paths assigned to TMPDIR / TEMP / TMP / WG_CLAUDE_DIR / PYTEST_DEBUG_TEMPROOT outside the allowed area; (b) git worktree add targets outside the allowed area, git clone targets whose first-level folder does not exist; (c) mkdir / md / New-Item and the like creating a first-level folder at a drive root (C:\\t, /c/w1); (d) creating or bulk-copying, inside a git work tree, a folder whose name looks temporary (tmp_, _bak, _copy, wt...) and is not covered by .gitignore. Allowed area: %SystemDrive%\\ClaudeWork, the session scratchpad, %TEMP%, <data root>/memory/_staging. Everything else (ordinary file writes, normally named folders under existing folders, cp of a single file) is not checked; fails open. Shipped off; true = enforce this layout on this machine.",
+    "enabled": false
+  },
+  "work_temp_cleanup": {
+    "_doc": "SessionEnd cleanup of verification temp folders (hooks/wg_work_temp_cleanup.py; guard family): subfolders under %SystemDrive%\\ClaudeWork\\t\\ last touched more than max_age_hours hours ago are deleted (the threshold avoids deleting what another session is still running); subfolders under ClaudeWork\\ other than t\\ untouched for more than stale_report_hours hours are only listed, never deleted (they may hold uncommitted work). Loose files and links are not touched; git worktrees are not pruned. How many were deleted, why some could not be, and the long-idle list go to stderr. Shipped off.",
+    "enabled": false,
+    "max_age_hours": 6,
+    "stale_report_hours": 24
   },
   "acceptance_spec": {
     "_doc": "Acceptance spec registration (hooks/acceptance_spec.py; the guardian's PostToolUse calls run() in the same process): when the AI writes <project root>/.claude/verify/acceptance-<slug>.md, the path is recorded in the sidecar workflow/acceptance-spec/<sid>.json, which the acceptance judge uses to find this task's acceptance criteria. Sends no text to the AI. Turn off with enabled:false.",
@@ -434,6 +464,7 @@
     ],
     "exclude": [
       "**/*.access.json",
+      "**/_atom_index.json.lock",
       "memory/_meta/**"
     ],
     "timeout_s": 60,
@@ -654,5 +685,10 @@
       "skills/upstream-change/**"
     ],
     "ledger": "workflow/root-leak-ledger.jsonl"
+  },
+  "memory_server": {
+    "_doc": "When the memory-server client sends its batches each session; unused when the organization layer's config/memory-server.json sets no server. Batches are always sent by a background process (hooks/memory-server-worker.py); the hook itself does no networking: once at SessionStart, once at PreCompact, once at SessionEnd (hello with ended=true), and at Stop only when at least flush_every_s seconds have passed since this session's last batch (sent even with an empty queue = heartbeat, so the server knows the session is still connected) or the queue holds at least flush_every_events events (counted only after the server answered the previous batch); otherwise nothing happens. Per-machine overrides go in the same-named section of workflow/config.local.json (exclude_projects lives there too). The decision is lib/server_proxy.flush_due.",
+    "flush_every_s": 300,
+    "flush_every_events": 50
   }
 }

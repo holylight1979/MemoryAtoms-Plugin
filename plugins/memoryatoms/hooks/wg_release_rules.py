@@ -66,10 +66,19 @@ RULES: Dict[str, str] = {
                            "ls-tree、rev-list、blame、describe、branch 無改名）且沒有寫到根層的目標 → 放行；擋就留 guard-crossrealm.jsonl（帶 session_id）。"
                            "「每段 git」只算 repo 在根層（家目錄 .claude、資料根、程式碼根）的段：Bash 用寫入目標掃描器的 cd／-C 追蹤推 repo，"
                            "cd 到專案 repo 之後的 git archive 不算；repo 推不出、參數（-o、--output=、目錄）碰到根層或含展不開的變數照算；"
-                           "有命令替換、git 字樣比掃描器認到的 git 段多（eval、bash -c、heredoc 裡）、GIT_DIR／GIT_WORK_TREE、PowerShell → 照舊整條每段都算。"
+                           "有命令替換、要算的 git 字樣（GIT_WORD_IN_OUTPUT_ARGS 不算的除外）比掃描器認到的 git 段多（eval、bash -c、heredoc 裡）、"
+                           "GIT_DIR／GIT_WORK_TREE、PowerShell → 照舊整條每段都算；這時 Bash 有要算的 git 字樣落在段首不是 git 的段"
+                           "（eval、bash -c、xargs、env、nohup、管給 sh 的 echo）、或整條沒有 git 開頭的段 → 照擋，擋訊息說認不出是哪一段在叫 git、"
+                           "證據是那一段（同一條裡另有唯讀的 git 段也一樣）。"
                            "寫入目標算不出（UNKNOWN）照擋，擋訊息說「算不出」不說「落在根層」。判定在 hooks/wg_core._root_git_segments。",
     "DOT_GIT_PATH_NOT_GIT_CALL": "跨層閘數 git 字樣、判指令有沒有 git 時，路徑裡的 `.git`（`ls repo/.git/hooks`）不算：它不是在叫 git。"
                                  "不然唯讀的 ls 會被當成「有 git、掃描器沒認到」，退回整條切段判。樣式在 hooks/wg_core._GIT_WORD_RE。",
+    "GIT_WORD_IN_OUTPUT_ARGS": "跨層閘數 git 字樣時，段首就是只印出或只讀的命令（echo、printf、ls、cat、grep、head、tail、type、which、wc）"
+                               "參數裡的不算：echo 的說明字、檔名 post-git-pull.sh、grep 樣式不是在叫 git。那段不能有寫到檔的重導向"
+                               "（/dev/null、2>&1 可以）、不能是 printf -v，管線後面也都要是這種段（輸出只到終端機；`echo '… git commit' | sh` 照算）。"
+                               "整條有命令或行程替換、heredoc、$'…'、${…引號…}、$_、改 PATH，或任一段段首是 shell 保留字、群組、括號、"
+                               "函式定義、eval、source、alias、hash、trap、exec、fc（整組輸出可再導走、改命令名指向、重跑字串）→ 一個都不豁免。"
+                               "判定在 hooks/wg_core._git_word_pieces。",
     "SEGMENTS_SPLIT_LIKE_SHELL": "整條切段判 git 時（_shlex_segments）照 shell 切：引號裡的換行不是段界，一行的引號沒收就接下一行再切，"
                                  "`python -c \"…多行…\"` 整段是一個參數，接到最後引號仍不完整才算解析不了；引號外的換行照切段；"
                                  "`;`／`&&`／`|` 黏在字上（`a; do`、`x&&git`）也是分隔。",
@@ -553,7 +562,7 @@ def _shlex_segments(raw: str) -> Optional[List[List[str]]]:
 def _git_segments_readonly(command: str, segments: Optional[Sequence[Sequence[str]]] = None) -> Tuple[bool, List[str]]:
     """每個以 git 開頭的指令段是不是唯讀子命令。回 (全唯讀, 證據)。segments 沒給：整條指令自己切段（_shlex_segments），
     每段 git 都判；給了（跨層閘從掃描器挑出 repo 在根層的 git 段，每段是 git 後面的參數）只判那幾段。
-    引號不完整、含命令替換（$( 或反引號）→ 判不了，當不唯讀。"""
+    引號不完整、含命令替換（$( 或反引號）→ 判不了，當不唯讀。一段 git 開頭的都沒有 → (False, [])。"""
     raw = str(command or "").replace("\r\n", "\n").replace("\r", "\n")
     if re.search(r"\$\(|`", raw):
         return False, [i18n.t("hook.release_rules.git_ro_cmd_subst")]
@@ -594,10 +603,12 @@ def _git_segments_readonly(command: str, segments: Optional[Sequence[Sequence[st
 
 
 def git_readonly_verdict(command: str, root_write_targets: Sequence[str],
-                         git_segments: Optional[Sequence[Sequence[str]]] = None) -> Verdict:
+                         git_segments: Optional[Sequence[Sequence[str]]] = None, stray_git: str = "") -> Verdict:
     """GIT_READONLY_SUBCMD：owed=False＝放行（每段 git 都唯讀、且寫入目標沒有落在根層）；owed=True＝照擋。
     root_write_targets 裡 UNKNOWN 開頭的是算不出的目標（擋訊息照實說算不出，不說落在根層）。
-    git_segments：要判的 git 段（git 後的參數）；None＝整條指令每段 git 都判；[]＝git 都在別的 repo 跑，不用判。"""
+    git_segments：要判的 git 段（git 後的參數）；None＝整條指令每段 git 都判；[]＝git 都在別的 repo 跑，不用判。
+    stray_git：整條判時，第一個有 git 字樣、段首卻不是 git 的段（eval、bash -c、xargs、管給 sh 的 echo…；呼叫端算）。
+    它、或整條找不到 git 開頭的段 → 照擋，說認不出是哪一段在叫 git，證據是那一段（不是「不是全唯讀」、也不是指令開頭）。"""
     if root_write_targets:
         known = [t for t in root_write_targets if not str(t).startswith("UNKNOWN")]
         why = i18n.t("hook.release_rules.git_ro_root_target") if known else i18n.t("hook.release_rules.git_ro_unknown_target")
@@ -606,8 +617,11 @@ def git_readonly_verdict(command: str, root_write_targets: Sequence[str],
         return Verdict("GIT_READONLY_SUBCMD", False, i18n.t("hook.release_rules.git_readonly_elsewhere"),
                        (i18n.t("hook.release_rules.git_readonly_none_in_root"),))
     ok, ev = _git_segments_readonly(command, git_segments)
-    if not ok:
-        return Verdict("GIT_READONLY_SUBCMD", True, i18n.t("hook.release_rules.git_readonly_not_all"), tuple(ev[-2:]) or (str(command)[:60],))
+    if not ok and ev:
+        return Verdict("GIT_READONLY_SUBCMD", True, i18n.t("hook.release_rules.git_readonly_not_all"), tuple(ev[-2:]))
+    if stray_git or not ok:                  # not ok 又沒證據＝整條沒有 git 開頭的段
+        return Verdict("GIT_READONLY_SUBCMD", True, i18n.t("hook.release_rules.git_word_unattributed"),
+                       ((stray_git or str(command))[:60],))
     return Verdict("GIT_READONLY_SUBCMD", False, i18n.t("hook.release_rules.git_readonly_all"), tuple(ev[:4]))
 
 
@@ -1871,6 +1885,36 @@ RULES.update({
 })
 
 
+# ─── 驗證檔檔頭閘（PreToolUse Bash／PowerShell 的 git commit；判法在 hooks/wg_verify_header_gate.py，這裡只登錄規則名與說明） ───
+RULES["VERIFY_HEADER_GUARD"] = ("git commit 那刻，這次提交新增進版控（HEAD 沒有這個路徑；改名、修改、刪除不算）、路徑有一段叫 verify、"
+                                "副檔名 .py／.js 的檔，前 40 行要有一行 `守：<路徑>` 或 `Guards: <路徑>`（逗號或頓號分開多個，相對 repo 根，"
+                                "每個都要是 repo 裡存在的檔、不能指自己；輔助模組寫它服務的測試檔）→ 沒有就擋：寫不出守的是哪個檔＝一次性腳本，"
+                                "放 %SystemDrive%\\ClaudeWork 或 memory/_staging。conftest.py、__init__.py、cassettes／fixtures 底下免檢。"
+                                "要提交哪些檔跟隱私閘同一份判法（tools/project-smells.py commit_entries，含同一條指令前面 git add 要加的）；"
+                                "拆不出、git 查詢失敗放行並留 stderr；包在 bash -c、別名裡的 commit 不查。"
+                                "只在被提交的 repo 是記憶系統自己的程式庫（跟程式碼根同一個 .git，含 worktree）時查，開關 verify_header_gate.enabled；"
+                                "別的專案預設不查，專案自己在 <repo 根>/.claude/workflow/config.json 寫 verify_header_gate.enabled=true 才查。"
+                                "判法在 hooks/wg_verify_header_gate.check，入口 handlers/pre_tool_use（隱私閘之後）。")
+
+
+# ─── 暫存路徑閘（PreToolUse Bash／PowerShell；判法在 hooks/wg_temp_path_gate.py，這裡只登錄規則名與說明） ───
+RULES["TEMP_PATH_OUTSIDE_WORKROOT"] = ("Bash／PowerShell 指令只看四類動作，其餘不管："
+                                       "(a) 測試暫存：pytest --basetemp、TMPDIR／TEMP／TMP／WG_CLAUDE_DIR／PYTEST_DEBUG_TEMPROOT 賦值（含 export、$env:X=）"
+                                       "的值是絕對路徑而且不在允許區 → 擋；"
+                                       "(b) 隔離複本：git worktree add 的目標不在允許區 → 擋；git clone 的目標只在第一層目錄不存在時擋（落在已存在的"
+                                       "根層第一層資料夾底下＝真專案）；"
+                                       "(c) 根層新建：mkdir／md／New-Item 的目標與上面抓到的路徑，第一層目錄（C:\\t、/c/w1）在磁碟上不存在 → 擋；"
+                                       "(d) 專案裡的暫存夾：mkdir／md／New-Item -ItemType Directory、cp -r／Copy-Item -Recurse／robocopy／xcopy 的目標、"
+                                       "git worktree add 的目標，最後一段名字像暫存（tmp、temp、scratch、wt、bak、backup、copy、old、out 開頭，或含 _tmp、"
+                                       "_bak、_backup、_copy、_old、-tmp、-bak、-copy、_test_out、結尾 .bak）而且落在某個 git repo 工作樹內 → 擋，"
+                                       "被那個 repo 的 .gitignore 蓋到放行；名字不像暫存不跑 git。"
+                                       "允許區：%SystemDrive%\\ClaudeWork、CLAUDE_SCRATCHPAD_DIR 與路徑含 AppData\\Local\\Temp\\claude\\ 的 scratchpad、"
+                                       "%TEMP%／%TMP%、<資料根>/memory/_staging。相對路徑照前面的 cd 與 tool cwd 解；含展不開的變數、heredoc 本文不判；"
+                                       "出錯放行留 stderr。開關 temp_path_gate.enabled。判法在 hooks/wg_temp_path_gate.check，入口 handlers/pre_tool_use。"
+                                       "用完的驗證暫存由 SessionEnd 清（hooks/wg_work_temp_cleanup：ClaudeWork\\t\\ 底下超過 work_temp_cleanup.max_age_hours "
+                                       "的子資料夾刪，t\\ 以外超過 stale_report_hours 的只列不刪）。")
+
+
 # ─── 收尾與子代理收尾跟上 Claude Code 新輸入欄位（事實與時點在 handlers/stop.py，這裡只登錄規則名與說明） ───
 RULES.update({
     "SUBAGENT_RESULT_FROM_SUBAGENT_STOP": "子代理注入的效用帳：背景子代理派出時 PostToolUse(Agent) 只拿到 async_launched、沒有內容；"
@@ -1953,7 +1997,7 @@ RULE_CLASS: Dict[str, str] = {
     **dict.fromkeys(("COMMIT_ORDER_DECISION_ALWAYS_LOGGED", "ORDER_UNTIL_PUSH", "TEMP_REPO_COMMIT_EXEMPT",
                      "CONFLICT_DECLARED_BY_AI",
                      "OVERVIEW_READONLY_PATHS", "VERIFY_FULL_RUN_NEEDS_USER_ORDER", "VERIFY_SAME_BATCH_ALREADY_GREEN",
-                     "VERIFY_BATCH_BLOCK_ONCE_PER_TURN"), "不在範圍"),
+                     "VERIFY_BATCH_BLOCK_ONCE_PER_TURN", "VERIFY_HEADER_GUARD", "TEMP_PATH_OUTSIDE_WORKROOT"), "不在範圍"),
 }
 RULE_MODE: Dict[str, str] = {name: BLOCK if name in RULE_CLASS else REMIND for name in RULES}
 
@@ -2106,3 +2150,12 @@ RULES.update({
 })
 RULE_MODE.setdefault("HOOK_TEXT_CAP_SELF_TRUNCATE", REMIND)
 RULE_MODE.setdefault("COMPACT_REINJECT_AT_SESSION_START", REMIND)
+
+RULES.update({
+    "TEMP_ARTIFACTS_LEFT_REMIND": "Stop 時產出物帳本上本 session 建的資料夾、git 工作樹、臨時 repo 此刻還在（aec_ledger.artifact_status 現場查）→ 提醒一行去刪、不擋："
+                                  "使用者看這次收尾出口的 systemMessage，模型由下一個工具結果收到（wg_overview.remind_queue）；最多列 8 個路徑。"
+                                  "不列：單一檔、暫存區的根本身（ClaudeWork、ClaudeWork\\t、%TEMP%、memory/_staging）、session scratchpad 底下的、按過保留的、開場快照比對出來的、repo 裡沒進版控也沒被 ignore 的新資料夾。"
+                                  "同一組清單本 session 只提醒一次（提醒帳鍵＝規則名＋清單雜湊）；寫碼守門開才跑，aec.tempfile_remind.enabled=false 關"
+                                  "（handlers/stop._temp_left_remind）。",
+})
+RULE_MODE.setdefault("TEMP_ARTIFACTS_LEFT_REMIND", REMIND)

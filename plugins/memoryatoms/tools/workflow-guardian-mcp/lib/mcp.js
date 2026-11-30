@@ -128,10 +128,19 @@ const TOOL_DEFINITIONS = [
       "Ensures correct metadata structure, runs write-gate dedup, " +
       "updates MEMORY.md index, and triggers vector indexing. " +
       "V4: supports shared/role/personal scopes; sensitive audience " +
-      "(architecture/decision) on shared auto-routes to _pending_review/.",
+      "(architecture/decision) on shared auto-routes to _pending_review/. " +
+      "Several cards in one call: pass items (array of per-card param objects, at most 20); " +
+      "they are written one by one in order through the same gates, each card carries its own declarations " +
+      "(dedupe / conflict / not_sensitive ...), one failing card does not stop the rest, and you resend only the failed ones. " +
+      "Single card: title, confidence, triggers, knowledge, mode are required.",
     inputSchema: {
       type: "object",
       properties: {
+        items: {
+          type: "array", maxItems: 20,
+          items: { type: "object", description: "One card: the same params as a single-card atom_write call (title, confidence, triggers, knowledge, mode, scope, domain, ...)." },
+          description: "Batch: write up to 20 cards in one call, serially. When given, do not pass any single-card params at the top level.",
+        },
         title: { type: "string", description: "Atom title (becomes # heading and filename slug)" },
         scope: {
           type: "string",
@@ -221,7 +230,7 @@ const TOOL_DEFINITIONS = [
         },
         depends: {
           type: "array", items: { type: "string" },
-          description: "Optional validity dependencies, e.g. [\"path:~/.claude/workflow/config.json\"] (root-layer card; ~/.claude/ stands for the data root) or [\"path:src/entrypoint.py\"] (project card, relative to project root). Cards are shared across machines: never write this machine's absolute path (C:/Users/<me>/...). Rendered as `- Depends:`; path: entries are machine-checked by health-check (missing → stale). replace: omit=keep, []=clear.",
+          description: "Optional validity dependencies, e.g. [\"path:~/.claude/workflow/config.json\"] (root-layer card; ~/.claude/ stands for the data root) or [\"path:src/entrypoint.py\"] (project card, relative to project root). Cards are shared across machines: never write this machine's absolute path (C:/Users/<me>/...). Rendered as `- Depends:`; path: entries are machine-checked by health-check (missing, or changed after the card was last verified → stale); exists:<path> only checks the file is still there (registration cards whose content does not track the file's edits). replace: omit=keep, []=clear.",
         },
         entry: {
           type: "array", items: { type: "string" },
@@ -282,7 +291,7 @@ const TOOL_DEFINITIONS = [
           description: "Skip write-time conflict detection (shared scope only). Use only for controlled migrations / tests.",
         },
       },
-      required: ["title", "confidence", "triggers", "knowledge", "mode"],
+      // 不列 required：items 批次時頂層不帶單張欄位；單張缺必填欄位由 toolAtomWrite 回錯（Missing required parameters）
     },
   },
   {
@@ -336,6 +345,7 @@ const TOOL_DEFINITIONS = [
         to: { type: "string", description: "Target folder — a memory-root or any subfolder under one (required for move)" },
         at: { type: "string", description: "Dir at/under the memory-root where the atom now lives (required for reconcile)" },
         scope: { type: "string", description: "Explicitly set the index scope on move (optional). Default: preserve the existing index scope — moves never reset scope on their own; scope_changed in the report is honest." },
+        scope_reason: { type: "string", description: "Moving into the root layer (global tree or cross-project personal) runs the same project-name scan as atom_write; one sentence why a literal project reference is cross-project lets it pass (same rule as atom_write scope_reason)" },
         dry_run: { type: "boolean", description: "Preview without applying changes" },
       },
       required: ["subcommand", "atom"],
@@ -349,7 +359,7 @@ const TOOL_DEFINITIONS = [
       "authority: global memory/ + memory/Failures/ + memory/_local/; project shared → " +
       "personal(current user) → role when scope=project), then " +
       "delegates to lib/atom_io.edit_metadata through the audit funnel. " +
-      "Pass any subset of triggers/related/tags/entry; at least one is required. " +
+      "Pass any subset of triggers/related/tags/entry/verified; at least one is required. " +
       "Each provided field fully replaces that field's existing value.",
     inputSchema: {
       type: "object",
@@ -374,6 +384,7 @@ const TOOL_DEFINITIONS = [
           type: "array", items: { type: "string" },
           description: t("mcp.atom_edit_meta.param_entry"),
         },
+        verified: { type: "boolean", description: t("mcp.atom_edit_meta.param_verified") },
         project_cwd: { type: "string", description: "Project root (required for project scope)" },
       },
       required: ["atom_name", "scope"],
@@ -474,7 +485,7 @@ const TOOL_DEFINITIONS = [
               reason: { type: "string", description: t("mcp.knowledge_harvest_report.param_reason") },
               route: {
                 type: "string",
-                enum: ["part_doc", "global", "org", "local", "shared", "candidate_global"],
+                enum: ["part_doc", "global", "org", "local", "shared", "candidate_global", "personal"],
                 description: t("mcp.knowledge_harvest_report.param_route"),
               },
               candidate_global: { type: "boolean", description: t("mcp.knowledge_harvest_report.param_candidate_global") },

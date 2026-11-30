@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # ─── Path setup ───────────────────────────────────────────────────────────────
 _HOOKS_DIR = str(Path(__file__).resolve().parent)   # 本檔所在的 hooks/（不用 Path.home()）
@@ -49,12 +49,16 @@ if _CLAUDE_ROOT not in sys.path:
 from lib.state_rmw import update_state_locked
 from lib.ollama_extract_core import (
     _atom_debug_log, _atom_debug_error,
-    _parse_llm_response,
     _estimate_tokens,
     ack_then_clear,
     SessionBudgetTracker,
+    # 使用者決策萃取的純邏輯（判準詞表、門檻、樣板、回覆解析、卡名）單一份在 lib，本機與遠端萃取共用
+    _EMOTION_WORDS, _DECISION_SIGNAL_WORDS, _EMOTIONAL_COMMITMENT,
+    DECISION_MIN_CONF, DECISION_REVIEW_CONF,
+    decision_prompt, parse_decision_response, decision_slug,
 )
 from lib.atom_io import auto_local_enabled, write_atom
+from lib.memory_layout import assert_memory_path_allowed, pending_dir
 from lib.transcript import last_assistant_text
 from wg_evasion import evaluate_session
 
@@ -68,24 +72,9 @@ if sys.platform == "win32":
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-# ─── Emotion / mixed-sentence patterns ────────────────────────────────────────
+# ─── Emotion / mixed-sentence patterns（詞表在 lib/ollama_extract_core）─────────
 
-_EMOTION_WORDS = re.compile(
-    r"爛|煩|累|氣|怒|恨|靠|幹|媽的|操|哭|崩潰|受不了|厭|無奈|沮喪|焦慮|"
-    r"frustrated|angry|annoyed|hate|sick of|tired of|ugh|damn|shit|fuck",
-    re.IGNORECASE,
-)
-
-_DECISION_SIGNAL_WORDS = re.compile(
-    r"記住|永遠|從此|以後都要|禁止|一律|統一|決定|規定|約定|改用|不要再|固定|"
-    r"remember|always|never|from now on|must|prefer|switch to|stop using",
-    re.IGNORECASE,
-)
-
-_EMOTIONAL_COMMITMENT = re.compile(
-    r"絕不|再也不|一律不|永遠不|never again|absolutely never",
-    re.IGNORECASE,
-)
+SNIPPET_MAX = 200   # 助手前一句取的字數上限（與記憶伺服器摘要的短引文欄同長）
 
 
 def _is_mixed_sentence(prompt: str) -> bool:
@@ -139,14 +128,9 @@ def _load_l1_prompt(user_prompt: str) -> str:
 
 
 def _load_l2_prompt(user_prompt: str, assistant_last: str) -> str:
-    """Load L2 prompt template and fill placeholders."""
-    template_path = _PROMPTS_DIR / "user-decision-l2.md"
+    """Load L2 prompt template and fill placeholders（組法在 lib/ollama_extract_core.decision_prompt）。"""
     try:
-        raw = template_path.read_text(encoding="utf-8")
-        template = _extract_prompt_block(raw)
-        template = template.replace("{{user_prompt}}", user_prompt)
-        template = template.replace("{{assistant_last_600_chars}}", assistant_last or "（無）")
-        return template
+        return decision_prompt(user_prompt, assistant_last)
     except (OSError, UnicodeDecodeError) as e:
         _atom_debug_error("user-extract:load_l2_prompt", e)
         return ""
@@ -220,26 +204,8 @@ def _call_l1(prompt_text: str) -> Optional[bool]:
 
 
 def _parse_l2_response(raw: str) -> Optional[Dict]:
-    """Parse L2 JSON response. Handles code fences, truncation."""
-    if not raw:
-        return None
-    raw = raw.strip()
-    # Strip markdown code fences
-    raw = re.sub(r'^```(?:json)?\s*\n?', '', raw)
-    raw = re.sub(r'\n?```\s*$', '', raw)
-    raw = raw.strip()
-    try:
-        match = re.search(r'\{[^}]*\}', raw, re.DOTALL)
-        if match:
-            data = json.loads(match.group(0))
-            return data
-    except (json.JSONDecodeError, ValueError):
-        pass
-    # Salvage via _parse_llm_response (returns list)
-    items = _parse_llm_response(raw)
-    if items and isinstance(items[0], dict):
-        return items[0]
-    return None
+    """Parse L2 JSON response. Handles code fences, truncation（解析在 lib/ollama_extract_core.parse_decision_response）。"""
+    return parse_decision_response(raw)
 
 
 def _call_l2(prompt_text: str) -> Optional[Dict]:
@@ -290,11 +256,8 @@ def _read_state(session_id: str) -> Optional[Dict]:
 # ─── Atom write via MCP subprocess ───────────────────────────────────────────
 
 def _slug_from_statement(statement: str) -> str:
-    """Generate a filesystem-safe slug from statement."""
-    # Take first 40 chars, keep alphanumeric + CJK
-    slug = re.sub(r'[^\w\u4e00-\u9fff-]', '-', statement[:40])
-    slug = re.sub(r'-+', '-', slug).strip('-').lower()
-    return slug or "auto-decision"
+    """Generate a filesystem-safe slug from statement（規則在 lib/ollama_extract_core.decision_slug）。"""
+    return decision_slug(statement)
 
 
 # 專案規則的「線索詞」（規則 PROJECT_RULE_WORDS_ARE_HINTS）：命中只代表「疑似專案專屬」，不替 AI 定案。
@@ -333,6 +296,59 @@ def project_rule_signal(statement: str, slug: str, triggers: List[str], cwd: str
         return {"verdict": "hint", "why": i18n.t("hook.user_extract_worker.possibly_project_specific_confirmed") + i18n.t("hook.user_extract_worker.list_sep").join(word_hits[:4]) + i18n.t("hook.user_extract_worker.msg_x"),
                 "hits": word_hits}
     return {"verdict": "none", "why": i18n.t("hook.user_extract_worker.personal_preference_no_project"), "hits": []}
+
+
+REJECT_REALM_OFF = "realm OFF"            # 自動歸本地開著、詞表卻沒載入
+REJECT_CATEGORY = "category REJECT"       # 全域卡分不出範疇（詞庫沒中、LLM 不確定）
+REJECT_CATEGORY_ERROR = "category ERROR"  # 分類器本身出錯
+
+
+def classify_write_target(write_scope: str, slug: str, triggers: List[str], statement: str,
+                          config: Dict[str, Any]) -> Dict[str, Any]:
+    """程式寫手寫卡前的範疇閘（lib/atom_io.write_atom 永不自動分類：scope=global／shared 的 create 要呼叫端給 domain）。
+    決策萃取寫卡（_write_atom_via_mcp）與記憶伺服器客端照做候選卡（lib/server_proxy）共用這一支。只判不寫。
+    回 {scope, realm, domain, reject, reason}：
+      global：自動歸本地（realm.auto_migrate）開著，先照詞表判 local（core 全專案注入／local 只在 ~/.claude 注入；
+        MCP 寫入鏈在 js 端會自動分，hook 寫入鏈寫前就分才與 MCP 對齊，安全預設 core），詞表沒載入 → reject REJECT_REALM_OFF；
+        沒歸本地就判核心範疇（詞庫 → 本地 LLM，lib.atom_locations.classify_category），分不出 → reject
+        REJECT_CATEGORY／REJECT_CATEGORY_ERROR（不落 Else）。
+      shared：判 shared/<Lv1>/ 範疇，分不出就 scope 改 personal、reason 寫原因（不丟知識、不拒寫；
+        專案規則只是暫時掛在本人名下，存量分流時再搬）。
+      其餘 scope 原樣回，不分類。"""
+    out: Dict[str, Any] = {"scope": write_scope, "realm": None, "domain": None, "reject": None, "reason": ""}
+    if write_scope == "global" and auto_local_enabled(config):   # 自動歸本地關著：不分、詞表缺也不擋，走下面的核心範疇
+        try:
+            from lib.atom_locations import classify_realm
+            rc = classify_realm(slug, triggers)
+            if rc.get("realm") == "disabled":
+                out["reject"] = REJECT_REALM_OFF
+                return out
+            if rc.get("realm") == "local" and rc.get("domain") and not rc.get("protected"):
+                out["realm"], out["domain"] = "local", rc["domain"]
+        except Exception as e:  # noqa: BLE001 — 分不出就走 core（原行為）
+            _atom_debug_error("user-extract:classify_realm", e)
+    if write_scope == "global" and out["realm"] is None:
+        try:
+            from lib.atom_locations import classify_category
+            cls = classify_category(slug, triggers, layer="core", excerpt=statement, config=config)
+        except Exception as e:  # noqa: BLE001 — 分類器本身炸＝error 態
+            cls = {"status": "error", "category": None, "reason": repr(e)}
+        if cls.get("status") in ("lex", "llm") and cls.get("category"):
+            out["domain"] = cls["category"]
+        else:
+            out["reject"] = REJECT_CATEGORY_ERROR if cls.get("status") == "error" else REJECT_CATEGORY
+            out["reason"] = cls.get("reason", "")
+    if write_scope == "shared":
+        try:
+            from lib.atom_locations import classify_category
+            cls = classify_category(slug, triggers, layer="shared", excerpt=statement, config=config)
+        except Exception as e:  # noqa: BLE001
+            cls = {"status": "error", "category": None, "reason": repr(e)}
+        if cls.get("status") in ("lex", "llm") and cls.get("category"):
+            out["domain"] = cls["category"]
+        else:
+            out["scope"], out["reason"] = "personal", cls.get("reason", "")
+    return out
 
 
 def _write_atom_via_mcp(
@@ -408,54 +424,22 @@ def _write_atom_via_mcp(
                 slug = alt_slug
                 break
 
-    # 範疇寫入閘（scope=global create 必給 domain）：程式寫手自行分類（詞庫 → 本地 LLM，
-    # lib.atom_locations.classify_category）；unsure/error → **拒寫**，候選改進
-    # _pending.candidates.md（前綴 [category REJECT|ERROR]）+ stderr 浮訊號，不落 Else。
-    domain = None
-    realm = None
-    if write_scope == "global" and auto_local_enabled(config):   # 自動歸本地（realm.auto_migrate）關著：不分、詞表缺也不擋，走下面的核心範疇
-        # realm 分類（core 全專案注入 / local 只在 ~/.claude 注入）：MCP 寫入鏈在 js 端
-        # 會自動分，hook 寫入鏈原本一律落 core、靠 SessionEnd sweep 事後搬——同一顆
-        # atom 依寫入路徑落點不同。改成寫前就分，與 MCP 對齊。安全預設 core。
-        try:
-            from lib.atom_locations import classify_realm
-            rc = classify_realm(slug, triggers)
-            if rc.get("realm") == "disabled":   # 詞表沒載入：判不出就不落卡，候選留在候選檔（開場紅字已講怎麼補）
-                _write_pending_candidate(l2_result, candidate, user, cwd, prefix="[realm OFF]")
-                return "rejected"
-            if rc.get("realm") == "local" and rc.get("domain") and not rc.get("protected"):
-                realm, domain = "local", rc["domain"]
-        except Exception as e:  # noqa: BLE001 — 分不出就走 core（原行為）
-            _atom_debug_error("user-extract:classify_realm", e)
-    if write_scope == "global" and realm is None:
-        try:
-            from lib.atom_locations import classify_category
-            cls = classify_category(slug, triggers, layer="core", excerpt=statement, config=config)
-        except Exception as e:  # noqa: BLE001 — 分類器本身炸＝error 態
-            cls = {"status": "error", "category": None, "reason": repr(e)}
-        if cls.get("status") in ("lex", "llm") and cls.get("category"):
-            domain = cls["category"]
-        else:
-            tag = "ERROR" if cls.get("status") == "error" else "REJECT"
-            print(f"[category] {tag} user-extract '{slug}': {cls.get('reason', '')}",
-                  file=sys.stderr)
-            _write_pending_candidate(l2_result, candidate, user, cwd,
-                                     prefix=f"[category {tag}]")
-            return "rejected"
-    if write_scope == "shared":
-        # shared create 也過範疇閘（shared/<Lv1>/）：分不出範疇就退回 personal，
-        # 不丟知識、不拒寫（專案規則只是暫時掛在本人名下，存量分流時再搬）。
-        try:
-            from lib.atom_locations import classify_category
-            cls = classify_category(slug, triggers, layer="shared", excerpt=statement, config=config)
-        except Exception as e:  # noqa: BLE001
-            cls = {"status": "error", "category": None, "reason": repr(e)}
-        if cls.get("status") in ("lex", "llm") and cls.get("category"):
-            domain = cls["category"]
-        else:
-            print(f"[category] shared→personal fallback user-extract '{slug}': {cls.get('reason', '')}",
-                  file=sys.stderr)
-            write_scope = "personal"
+    # 範疇寫入閘（判法與各態在 classify_write_target）：分不出 → 拒寫，候選改進 _pending.candidates.md＋stderr 浮訊號
+    target = classify_write_target(write_scope, slug, triggers, statement, config)
+    if target["reject"] == REJECT_REALM_OFF:   # 詞表沒載入：判不出就不落卡，候選留在候選檔（開場紅字已講怎麼補）
+        _write_pending_candidate(l2_result, candidate, user, cwd, prefix=f"[{REJECT_REALM_OFF}]")
+        return "rejected"
+    if target["reject"]:
+        tag = "ERROR" if target["reject"] == REJECT_CATEGORY_ERROR else "REJECT"
+        print(f"[category] {tag} user-extract '{slug}': {target['reason']}",
+              file=sys.stderr)
+        _write_pending_candidate(l2_result, candidate, user, cwd,
+                                 prefix=f"[{target['reject']}]")
+        return "rejected"
+    if target["scope"] != write_scope:
+        print(f"[category] shared→personal fallback user-extract '{slug}': {target['reason']}",
+              file=sys.stderr)
+    write_scope, realm, domain = target["scope"], target["realm"], target["domain"]
 
     # 來源：Source 指到 session（turn_id 非 transcript uuid，故只記 session＋日期）；
     # Quote 存使用者原話（消毒單行 ≤200 字），transcript 清掉後仍回得出原句。
@@ -501,6 +485,9 @@ def _write_atom_via_mcp(
     err = result.error or ""
     if "already exists" in err:
         return "deduped"
+    if (getattr(result, "extra", None) or {}).get("blocked") == "sensitive":   # 背景沒人判隱私：知識落根層待審，不丟
+        from lib.atom_io import write_sensitive_pending
+        return "rejected" if write_sensitive_pending(slug, knowledge_lines) else "failed"
     _atom_debug_error("user-extract:_write_atom", Exception(err))
     return "failed"
 
@@ -523,13 +510,12 @@ def _write_pending_candidate(
     project_root = find_project_root(cwd) if cwd else None
     if project_root and not _project_memory_ready(Path(project_root)):
         project_root = None   # 插件版：專案記憶沒初始化就不在使用者專案裡建資料夾，落資料根（讀者兩處都掃）
-    if project_root:
-        auto_dir = Path(project_root) / ".claude" / "memory" / "personal" / "auto" / user
-    else:
-        auto_dir = CLAUDE_DIR / "memory" / "personal" / "auto" / user
-
-    auto_dir.mkdir(parents=True, exist_ok=True)
+    mem_root = Path(project_root) / ".claude" / "memory" if project_root else CLAUDE_DIR / "memory"
+    auto_dir = pending_dir(mem_root, user)
     pending_file = auto_dir / "_pending.candidates.md"
+    if not assert_memory_path_allowed(pending_file):   # 記憶根允許清單閘：不合法就不寫（stderr 已印一行）
+        return False
+    auto_dir.mkdir(parents=True, exist_ok=True)
 
     statement = l2_result.get("statement", "")
     conf = l2_result.get("conf", 0.0)
@@ -570,6 +556,55 @@ def _record_skip(session_id: str, reason: str, candidate: Dict, text: str) -> bo
                                  f"reason={reason} turn={candidate.get('turn_id', '')} text={excerpt!r}")
 
 
+# ─── 候選的使用者原話與回合序號 ────────────────────────────────────────────────
+# UPS 的意圖偵測（hooks/handlers/ups_gates.py 的 User Decision Detector）把像決策的那則使用者原話排進
+# state.pending_user_extract[]：{turn_id: "<session_id>-<回合序號>", prompt, score, matched, ts}。
+# 本機萃取（run_user_extraction）與送記憶伺服器的摘要（hooks/handlers/session_end.py 的 job/extract_hint）都用下面兩支取。
+
+def candidate_text(candidate: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """候選 → (使用者自己打的字（保留換行）, 不送萃取的原因)；原因是 None 才送。
+    來源權威不交 LLM 判：舊版排進佇列的通知、其他 session 的訊息、貼上的材料在這裡擋下（not-user-typed）；
+    一次性 session 指示也不送（session-directive(<樣板>)）。"""
+    typed = user_own_text(candidate.get("prompt", "") or "", keep_lines=True)
+    directive = _session_directive_reason(typed) if typed else None
+    if not typed or directive:
+        return typed, (f"session-directive({directive})" if typed else "not-user-typed")
+    return typed, None
+
+
+_CODE_FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)   # 程式碼圍欄整段（沒收尾的到結尾）
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    try:
+        ts = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else None   # 沒時區的比不了先後（逐字稿是 UTC Z、候選是本地帶時差）
+
+
+def candidate_assistant_prev(candidate: Dict[str, Any], assistant_texts: List[Tuple[str, str]]) -> str:
+    """候選那回合之前助手最後一則文字（記憶伺服器摘要的 assistant_prev，伺服器填進 L2 prompt 的「助手前一句」）。
+    assistant_texts 是 lib/transcript.assistant_texts_with_time 讀出的 (時間, 文字)——同 _get_assistant_last_600 的讀法，
+    只看文字區塊；這裡只取候選 ts（UPS 排進佇列的時間）之前最後一則，去掉程式碼圍欄、空白併成一格，取前 SNIPPET_MAX 字。
+    候選沒有 ts 或之前沒有助手文字回 ""。"""
+    before = _parse_ts(candidate.get("ts"))
+    if before is None:
+        return ""
+    prev = ""
+    for at, text in assistant_texts:
+        ts = _parse_ts(at)
+        if ts is not None and ts < before:
+            prev = text
+    return " ".join(_CODE_FENCE_RE.sub(" ", prev).split())[:SNIPPET_MAX]
+
+
+def candidate_turn(candidate: Dict[str, Any]) -> int:
+    """候選的回合序號：turn_id 最後一個 "-" 之後的數字（UPS 當時的 topic_tracker.prompt_count）；讀不出回 0。"""
+    tail = str(candidate.get("turn_id") or "").rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else 0
+
+
 # ─── Main extraction pipeline ────────────────────────────────────────────────
 
 def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -608,12 +643,9 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
         prompt_text = candidate.get("prompt", "") or ""
         stats["processed"] += 1
 
-        # ── 來源重驗（空候選也算）＋一次性 session 指示：不送 LLM，萃取紀錄留一行 skip 原因 ──────
-        # 來源權威不交 LLM 判：舊版排進佇列的通知、其他 session 的訊息、貼上的材料在這裡擋下。
-        typed = user_own_text(prompt_text, keep_lines=True)
-        directive = _session_directive_reason(typed) if typed else None
-        if not typed or directive:
-            reason = f"session-directive({directive})" if typed else "not-user-typed"
+        # ── 來源重驗（空候選也算）＋一次性 session 指示：不送 LLM，萃取紀錄留一行 skip 原因（判法在 candidate_text）──
+        typed, reason = candidate_text(candidate)
+        if reason:
             if _record_skip(session_id, reason, candidate, prompt_text):
                 processed_indices.append(idx)   # 紀錄寫進去才清佇列；寫不進去留著下次再記
             stats["skipped"] += 1
@@ -739,12 +771,12 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
             pass
 
         # ── Conf-based routing ────────────────────────────────────────
-        if conf < 0.70:
+        if conf < DECISION_REVIEW_CONF:
             # Low confidence → skip
             processed_indices.append(idx)
             continue
 
-        if conf < 0.92:
+        if conf < DECISION_MIN_CONF:
             # Medium confidence → write to _pending.candidates.md
             _write_pending_candidate(l2_result, candidate, user, cwd)
             processed_indices.append(idx)
@@ -795,7 +827,7 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
             dedup_hit += 1
         elif result == "failed":
             write_failed.append(ext.get("statement", "")[:80])
-        elif result == "rejected":  # 範疇閘分不出 → 候選已進 _pending.candidates.md
+        elif result == "rejected":  # 範疇閘分不出或隱私字眼擋下 → 候選已進 _pending.candidates.md
             category_rejected.append(ext.get("statement", "")[:80])
 
     # Save state with confirmed_extractions (含 write_result)：鎖裡重讀最新那份再加（同一把 state 鎖，拿不到留待併帳）

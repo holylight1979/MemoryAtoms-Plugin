@@ -65,6 +65,7 @@ _LINES = {
     "org_memory": lambda v: t("hook.degraded.org_memory", **v),
     "org_memory_roots": lambda v: t("hook.degraded.org_memory_roots", **v),
     "org_roles": lambda v: t("hook.degraded.org_roles", **v),
+    "org_role_provider": lambda v: t("hook.degraded.org_role_provider", **v),
     "realm_lexicon": lambda v: t("hook.degraded.realm_lexicon", **v),
     "taxonomy": lambda v: t("hook.degraded.taxonomy", **v),
     "trigger_handling": lambda v: t("hook.degraded.trigger_handling", **v),
@@ -92,9 +93,48 @@ def notify(feature: str, **values: object) -> None:
         line = f"{TAG} {line} " + " ".join(f"{k}={v}" for k, v in values.items())
     _found[feature] = line
     _values[feature] = dict(values)
+    _report_to_server(feature, line)
     try:
         if sys.stderr:
             sys.stderr.write(line + "\n")
+    except (OSError, ValueError):
+        pass
+
+
+def _lib_package() -> None:
+    """lib 套件找得到：本檔可能被當頂層模組載入（hooks／CLI 把 lib 加進 sys.path），記憶伺服器客端一律走 lib.server_proxy 那一份。"""
+    if str(CODE_ROOT) not in sys.path:
+        sys.path.append(str(CODE_ROOT))
+
+
+def _report_to_server(feature: str, line: str) -> None:
+    """有設記憶伺服器時多排一筆 control/degraded（沒設＝LocalServer 不做事，跟今天一樣只印本機）。
+    沒設伺服器（lib/server_config：只讀設定檔）就不載 lib/server_proxy。"""
+    try:
+        _lib_package()
+        from lib.server_config import server_configured
+        if not server_configured():
+            return
+        from lib.server_proxy import report_degraded
+        report_degraded(feature, line)
+    except Exception as e:   # 紅字本身不能因為回報失敗而斷；report_degraded 自己也接住了，這層防載不到模組
+        try:
+            sys.stderr.write(f"[memory-server] degraded event not queued: {type(e).__name__}: {e}\n")
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+_said_once: Set[str] = set()   # server_step_failed 這個行程已印過的地方
+
+
+def server_step_failed(place: str, err: BaseException) -> None:
+    """記憶伺服器的步驟（開場讀回信快取、派送批）沒做成：除了 atom-debug.log，畫面也出一行 stderr；同一行程同一處只印一次。"""
+    if place in _said_once:
+        return
+    _said_once.add(place)
+    try:
+        if sys.stderr:
+            sys.stderr.write(f"[memory-server] {place} skipped: {type(err).__name__}: {err}\n")
     except (OSError, ValueError):
         pass
 
@@ -131,6 +171,7 @@ _ALERT_SPEC = {
     "vector_foreign": ("vector_foreign", "open", lambda v: t("hook.phase_alerts.fix.d13", **v)),
     "core_rules": ("core_rules", "open", lambda v: t("hook.phase_alerts.fix.d14", **v)),
     "mcp": ("mcp", "open", lambda v: t("hook.phase_alerts.fix.d15", **v)),
+    "org_role_provider": ("org_role_provider", "open", lambda v: t("hook.phase_alerts.fix.d16", **v)),
 }
 
 

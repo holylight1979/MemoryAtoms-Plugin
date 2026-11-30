@@ -29,7 +29,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import i18n
 from .atom_spec import (
-    DEPENDS_PATH_PREFIX, EPISODIC_DIR_NAME, depends_base_for_file, resolve_depends_path,
+    DEPENDS_PATH_PREFIX, EPISODIC_DIR_NAME, depends_base_for_file, parse_depends_entry, resolve_depends_path,
 )
 from .edition import CODE_ROOT
 from .project_root import claude_data_dir
@@ -173,13 +173,13 @@ def infer_depends(texts: Iterable[Optional[str]], atom_path: Path, *,
 
 
 def _dep_key(entry: str, base: Optional[Path]) -> str:
-    s = entry.strip()
-    if not s.startswith(DEPENDS_PATH_PREFIX):
-        return s
+    kind, value = parse_depends_entry(entry)
+    if kind is None:
+        return value
     try:
-        return str(resolve_depends_path(s[len(DEPENDS_PATH_PREFIX):].strip(), base=base).resolve()).lower()
+        return str(resolve_depends_path(value, base=base).resolve()).lower()
     except OSError:
-        return s.lower()
+        return value.lower()
 
 
 def merge_depends(existing: Optional[List[str]], inferred: List[str], atom_path: Path) -> Optional[List[str]]:

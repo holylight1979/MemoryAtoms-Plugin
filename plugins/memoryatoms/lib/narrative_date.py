@@ -26,7 +26,7 @@ RULE_NAME = "KNOWLEDGE_LINE_NO_NARRATIVE_DATE"
 META_PREFIX = (
     "- Scope:", "- Author:", "- Confidence:", "- Trigger:", "- Created-at:", "- Source:", "- Quote:",
     "- Status:", "- Related:", "- Last-used:", "- Depends:", "- Tags:", "- Audience:", "- Supersedes:",
-    "- Pending-review-by:", "- Merge-strategy:", "- Confirmations:", "- ReadHits:",
+    "- Pending-review-by:", "- Merge-strategy:", "- Confirmations:", "- ReadHits:", "- Verified-at:",
 )
 
 # 日期 token：YYYY-MM-DD（可帶 ～MM-DD／～DD 區間）、YYYY-MM、YYYY年M月（D日）

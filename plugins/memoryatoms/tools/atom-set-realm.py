@@ -69,7 +69,7 @@ except Exception:  # taxonomy 缺 → 閘視為關（flat 落點仍可用）
     _core_categories = None
     _gate_enabled = None
 from lib.atom_io import write_index, write_text_lf, _audit_log, _gen_audit_id  # noqa: E402
-from lib.atom_index_json import load_atom_index_json, retry_busy, save_index_with_mirror  # noqa: E402
+from lib.atom_index_json import index_lock, load_atom_index_json, retry_busy, save_index_with_mirror  # noqa: E402
 from lib.atom_access import (  # noqa: E402
     access_sidecar_path, merge_access_records, move_atom_pair, prune_empty_parents,
 )
@@ -591,29 +591,30 @@ def _rewrite_index_paths(rows: List[Dict[str, Any]], *, reverse: bool = False) -
     """
     if not rows:
         return []
-    data = load_atom_index_json(GLOBAL_MEMORY_DIR, strict=True)
-    by_name = {a.get("name"): a for a in data.get("atoms", []) if isinstance(a, dict)}
-    frm, to = ("to", "from") if reverse else ("from", "to")
-    todo, stale = [], []
-    for r in rows:
-        cur = (by_name.get(r["name"]) or {}).get("path")
-        if cur == r[frm]:
-            todo.append(r)
-        elif cur != r[to]:
-            stale.append(r["name"])
-    if stale and not reverse:
-        raise RuntimeError(f"index changed during the move (rows no longer at the expected path): {stale[:5]}")
-    if not todo:
-        return stale
-    for r in todo:
-        by_name[r["name"]]["path"] = r[to]
-    try:
-        save_index_with_mirror(GLOBAL_MEMORY_DIR, data)
-    except OSError:
-        now = {a.get("name"): a.get("path") for a in load_atom_index_json(GLOBAL_MEMORY_DIR).get("atoms", [])
-               if isinstance(a, dict)}
-        if any(now.get(r["name"]) != r[to] for r in todo):
-            raise
+    with index_lock(GLOBAL_MEMORY_DIR):   # 讀→改 path→存同一把鎖
+        data = load_atom_index_json(GLOBAL_MEMORY_DIR, strict=True)
+        by_name = {a.get("name"): a for a in data.get("atoms", []) if isinstance(a, dict)}
+        frm, to = ("to", "from") if reverse else ("from", "to")
+        todo, stale = [], []
+        for r in rows:
+            cur = (by_name.get(r["name"]) or {}).get("path")
+            if cur == r[frm]:
+                todo.append(r)
+            elif cur != r[to]:
+                stale.append(r["name"])
+        if stale and not reverse:
+            raise RuntimeError(f"index changed during the move (rows no longer at the expected path): {stale[:5]}")
+        if not todo:
+            return stale
+        for r in todo:
+            by_name[r["name"]]["path"] = r[to]
+        try:
+            save_index_with_mirror(GLOBAL_MEMORY_DIR, data)
+        except OSError:
+            now = {a.get("name"): a.get("path") for a in load_atom_index_json(GLOBAL_MEMORY_DIR).get("atoms", [])
+                   if isinstance(a, dict)}
+            if any(now.get(r["name"]) != r[to] for r in todo):
+                raise
     return stale
 
 

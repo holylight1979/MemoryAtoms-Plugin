@@ -46,9 +46,9 @@ import i18n  # lib/：給人看的提示走語言表
 _LIB_PARENT = str(Path(__file__).resolve().parents[1])
 if _LIB_PARENT not in sys.path:
     sys.path.insert(0, _LIB_PARENT)
-from lib.atom_io import build_atom_content, narrative_date_error, write_raw  # noqa: E402
+from lib.atom_io import build_atom_content, narrative_date_error, write_raw, write_sensitive_pending  # noqa: E402
 from lib.atom_spec import slugify  # noqa: E402
-from lib.sensitive_gate import sensitive_words  # noqa: E402
+from lib.sensitive_gate import sensitive_words, write_fields_text  # noqa: E402
 
 WORKFLOW_DIR = CLAUDE_DIR / "workflow"
 
@@ -562,7 +562,7 @@ def _flush_item_to_atom(content: str, triggers: list, *,
     content-as-filename 碎片污染 memory/ 根層）。改 build_atom_content + write_raw 直寫
     dedup_dir（`_drafts/` 被 sync-atom-index 排除 → 不入索引、不注入、不計數）。草稿待人工
     檢視/手動晉升；真有值的知識在工作中已正規記錄（changelog / atom_write）。
-    content 推 slug、路徑去重 + -N 防撞。Returns 'wrote' | 'deduped' | 'failed'。
+    content 推 slug、路徑去重 + -N 防撞。Returns 'wrote' | 'deduped' | 'pending'（隱私字眼擋下、已落根層待審）| 'failed'。
 
     範疇寫入閘豁免：`_drafts/` 草稿牢籠不是 atom（不入索引、不注入），不經
     memory/<範疇>/ 分類；晉升為 atom 時才走 atom_write（屆時必給 domain）。
@@ -570,6 +570,9 @@ def _flush_item_to_atom(content: str, triggers: list, *,
     content = content.strip()
     triggers = [t.strip() for t in (triggers or []) if t and str(t).strip()] or ["auto-capture"]
     slug = slugify(content[:60]) or "auto-capture"
+    # 草稿直寫不經 write_atom，背景萃取的隱私字眼閘要在這裡補：命中就不寫草稿，改落根層待審（不丟）
+    if sensitive_words(write_fields_text({"title": slug, "triggers": triggers, "knowledge": [content]})):
+        return "pending" if write_sensitive_pending(slug, [content]) else "failed"
 
     try:
         dedup_dir.mkdir(parents=True, exist_ok=True)
@@ -646,7 +649,7 @@ def _session_end_writeback(ctx: dict, result: dict) -> None:
         status = _flush_item_to_atom(
             content, it.get("domain_tags", []),
             scope=flush_scope, project_cwd=flush_pcwd, dedup_dir=dedup_dir)
-        if status in ("wrote", "deduped"):
+        if status in ("wrote", "deduped", "pending"):   # pending：隱私字眼擋下、已落待審，不再重試
             seen.append(content)
             if status == "wrote":
                 n_written += 1
@@ -673,12 +676,19 @@ _FAILURE_TYPE_FILE = {
     "cognitive": "cognitive-patterns.md",
 }
 
-_FAILURE_TITLES = {
-    "env": "環境踩坑（Environment Traps）",
-    "assumption": "假設錯誤（Wrong Assumptions）",
-    "silent": "靜默失敗（Silent Failures）",
-    "cognitive": "認知模式偏差（Cognitive Patterns）",
+# 每型的名字（單一來源）：中文名、無主題標題括號裡的英文名、有主題時觸發詞用的英文詞
+_FAILURE_TYPE_NAMES = {
+    "env": ("環境踩坑", "Environment Traps", "env trap"),
+    "assumption": ("假設錯誤", "Wrong Assumptions", "wrong assumption"),
+    "silent": ("靜默失敗", "Silent Failures", "silent failure"),
+    "cognitive": ("認知模式偏差", "Cognitive Patterns", "cognitive pattern"),
 }
+
+_FAILURE_TITLES = {k: f"{zh}（{en}）" for k, (zh, en, _w) in _FAILURE_TYPE_NAMES.items()}
+
+# 全域失敗家族的檔名後綴：專案層同主題同型的帳與全域同 stem 時，專案那張會遮蔽全域那張；
+# 後綴不前綴——失敗家族判定看的是 index stem 與 feedback- 等開頭，後綴不改分類。
+_FAILURE_GLOBAL_SUFFIX = "-global"
 
 # ── 失敗深記：多區塊骨架 ──────────────────────────────────────────────
 #
@@ -778,16 +788,43 @@ def _failure_topic(content: str, tags: list, ftype: str, config: dict) -> str:
         return ""
 
 
+def _is_global_memory_path(p: Path) -> bool:
+    """p 是否在全域記憶樹（atom_locations.GLOBAL_MEMORY_DIR）底下；檔名規則與索引 scope 共用這一個判法。"""
+    from lib.atom_locations import GLOBAL_MEMORY_DIR
+    return p.resolve().is_relative_to(GLOBAL_MEMORY_DIR.resolve())
+
+
 def _failure_target(failures_dir: Path, ftype: str, topic: str) -> Path:
-    """<failures_dir>/<主題>/<type>-<主題slug>.md；無主題 → <failures_dir>/<type>.md（舊扁平）。
+    """專案層：<failures_dir>/<主題>/<type>-<主題slug>.md；無主題 → <failures_dir>/<type>.md。
+    全域家族：同上再加 -global 後綴（<type>-<主題slug>-global.md／<type>-global.md），
+    免得專案層同主題同型的帳同 stem、把全域那張遮蔽掉。
     檔名帶主題 slug：index 以 name 為鍵，不同主題的同型檔不能同 stem。"""
     stem = _FAILURE_TYPE_FILE[ftype].removesuffix(".md")
+    suffix = _FAILURE_GLOBAL_SUFFIX if _is_global_memory_path(failures_dir) else ""
     if not topic:
-        return failures_dir / _FAILURE_TYPE_FILE[ftype]
-    return failures_dir / topic / f"{stem}-{slugify(topic)}.md"
+        return failures_dir / f"{stem}{suffix}.md"
+    return failures_dir / topic / f"{stem}-{slugify(topic)}{suffix}.md"
 
 
-def _failure_index_upsert(target: Path, ftype: str, config: dict) -> None:
+def _failure_title(ftype: str, topic: str) -> str:
+    """新建帳的標題：有主題 →「<型別中文名>（<主題>）」；無主題 → 舊標題。"""
+    if topic and ftype in _FAILURE_TYPE_NAMES:
+        return f"{_FAILURE_TYPE_NAMES[ftype][0]}（{topic}）"
+    return _FAILURE_TITLES.get(ftype, ftype)
+
+
+def _failure_triggers(ftype: str, topic: str) -> list:
+    """新建帳的觸發詞（檔內 Trigger 與索引 triggers 同一份）。
+    有主題 → 主題詞、主題詞＋型別中文名、型別中文名、該型英文詞：同型不同主題的帳彼此只共用
+    後兩個、和無主題那組也只共用兩個（memory-audit 判重複的門檻是共用 ≥3）。無主題 → 每型固定那組。"""
+    if topic and ftype in _FAILURE_TYPE_NAMES:
+        zh, _en, word = _FAILURE_TYPE_NAMES[ftype]
+        return [topic, f"{topic}{zh}", zh, word]
+    fixed = _FAILURE_TRIGGERS.get(ftype, _FAILURE_TRIGGERS["assumption"])
+    return [s.strip() for s in fixed.split(",") if s.strip()]
+
+
+def _failure_index_upsert(target: Path, ftype: str, config: dict, topic: str = "") -> None:
     """新建失敗檔同時 upsert 索引（否則 audit 報未索引）。全域家族 → memory/_atom_index.json；
     專案層 → <mem>/_atom_index.json。失敗只記 debug log，不擋。"""
     try:
@@ -795,7 +832,7 @@ def _failure_index_upsert(target: Path, ftype: str, config: dict) -> None:
         from lib.atom_locations import GLOBAL_MEMORY_DIR
         t = target.resolve()
         gm = GLOBAL_MEMORY_DIR.resolve()
-        if t.is_relative_to(gm):
+        if _is_global_memory_path(target):
             base, root, scope = gm, gm.parent, "global"
         else:
             base = next((p for p in t.parents if (p / "_atom_index.json").exists()), None)
@@ -803,7 +840,7 @@ def _failure_index_upsert(target: Path, ftype: str, config: dict) -> None:
                 _atom_debug_log("failure_writeback", f"no _atom_index.json above {target}", config)
                 return
             root, scope = base.parent, "shared"
-        triggers = [s.strip() for s in _FAILURE_TRIGGERS[ftype].split(",") if s.strip()]
+        triggers = _failure_triggers(ftype, topic)
         res = write_index(base, target.stem, t.relative_to(root).as_posix(), triggers,
                           source="hook:extract-worker", scope=scope)
         if not res.ok:
@@ -813,7 +850,7 @@ def _failure_index_upsert(target: Path, ftype: str, config: dict) -> None:
 
 
 def _failure_writeback(ctx: dict, items: list) -> None:
-    """將萃取的失敗記錄寫入對應 failure atom 檔（<failures_dir>/<主題>/<type>-<主題>.md）。
+    """將萃取的失敗記錄寫入對應 failure atom 檔（檔名規則見 _failure_target；全域家族多 -global 後綴）。
 
     主題經 _failure_topic（classify → fallback，永不拒）；新建檔同時 upsert 索引。
     """
@@ -874,8 +911,8 @@ def _failure_writeback(ctx: dict, items: list) -> None:
                 _atom_debug_log("failure_writeback", f"funnel reject: {res.error}", config)
                 continue
         else:
-            _create_failure_atom(target, ftype, entry_block)
-            _failure_index_upsert(target, ftype, config)
+            _create_failure_atom(target, ftype, entry_block, topic)
+            _failure_index_upsert(target, ftype, config, topic)
         written += 1
 
     if written:
@@ -930,8 +967,9 @@ _FAILURE_TRIGGERS = {
 }
 
 
-def _create_failure_atom(path: Path, ftype: str, first_block: str) -> None:
+def _create_failure_atom(path: Path, ftype: str, first_block: str, topic: str = "") -> None:
     """建立最小 failure atom 檔（專案層首次寫入用）。first_block 為多區塊骨架。
+    標題與 Trigger 帶主題（_failure_title／_failure_triggers），各主題的帳才不會被判成重複卡。
 
     走 atom_io.write_raw funnel（failures 子族不符 V4 build_atom_content
     規範 — 用 Type/Created 而非 Last-used，故走 raw escape hatch；Trigger 仍必填）。
@@ -939,10 +977,10 @@ def _create_failure_atom(path: Path, ftype: str, first_block: str) -> None:
     索引 upsert 由 _failure_index_upsert 補。
     """
     content = (
-        f"# {_FAILURE_TITLES.get(ftype, ftype)}\n\n"
+        f"# {_failure_title(ftype, topic)}\n\n"
         f"- Scope: project\n"
         f"- Confidence: [臨]\n"
-        f"- Trigger: {_FAILURE_TRIGGERS.get(ftype, _FAILURE_TRIGGERS['assumption'])}\n"
+        f"- Trigger: {', '.join(_failure_triggers(ftype, topic))}\n"
         f"- Type: procedural\n"
         f"- Created-at: {datetime.now().strftime('%Y-%m-%d')}\n\n"
         f"## 知識\n\n{first_block}\n\n"

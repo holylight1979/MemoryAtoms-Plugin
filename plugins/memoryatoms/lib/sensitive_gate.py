@@ -8,7 +8,7 @@
   - secret 側（check_secret_write）：secret=true 的卡整張沒命中隱私字眼不收；知識段只有部分行命中要拆成兩張；
     帶 secret_reason=<理由> 可整張收（留稽核）。
 誰在用：atom_io（寫檔前）、atom_io_cli 的 sensitive_check（MCP atom_write）、wg_vcs_sync（commit 前）、
-  extract-worker（背景萃取沒人能判，命中就不寫）、provenance（自動回填的使用者原話，命中就不填）、
+  extract-worker 與 user-extract（背景萃取沒人能判，命中就不寫卡、改落根層 personal/auto/<本人>/_pending.candidates.md 待審）、provenance（自動回填的使用者原話，命中就不填）、
   health-weekly（週掃）、atom-heal、indexer。
 只依賴 stdlib：hooks 以頂層模組載入、tools 以 lib.sensitive_gate 載入都要能跑。
 """

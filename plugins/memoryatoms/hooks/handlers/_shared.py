@@ -8,7 +8,7 @@ handlers/_shared.py — module-level state + 跨 handler 共用 helper
 - _call_project_hook（subprocess invoke project hook）
 - _cleanup_old_states（state 檔 TTL 清理）
 - _is_ephemeral_path（路徑過濾）／note_ephemeral_skip（暫存目錄專案的寫入不記帳時，一個專案根說一次）
-- _maybe_spawn_user_extract_worker（user extract worker spawn）
+- _maybe_spawn_user_extract_worker（user extract worker spawn；記憶伺服器 full 模式不派，萃取交伺服器）
 """
 
 import json
@@ -294,7 +294,8 @@ WORKFLOW_RETENTION: List[Dict[str, Any]] = [
     {"dir": "", "patterns": ("companion-*.json",), "kind": "age", "param": 7,
      "keep": "7 天", "why": "codex 旁路紀錄只給當時那個 session 用"},
     {"dir": "", "patterns": ("coord-warn-cache-*.tmp", "state-*.tmp", "companion-*.tmp", "*.corrupt*", "coord-warn-cache-*.json",
-                             "state-*.pending", "_overview-hub-retired-warned.json.*.tmp"),
+                             "state-*.pending", "_overview-hub-retired-warned.json.*.tmp",
+                             "_supersedes-memo.json.*.tmp"),
      "kind": "age", "param": 7, "keep": "7 天",
      "why": "寫到一半被砍的殘檔、壞檔備份與協調快取，沒人讀；state 待併帳只有同一個 session 下一支 hook 併，7 天沒併＝session 早結束"},
     {"dir": "", "patterns": ("read-log-*.jsonl", "read-log-*.lock"), "kind": "age", "param": 7, "keep": "7 天（同 state 檔最長）",
@@ -313,6 +314,8 @@ WORKFLOW_RETENTION: List[Dict[str, Any]] = [
      "keep": "7 天", "why": "只防同一 session 重複要求 post-mortem"},
     {"dir": "need-goal", "patterns": ("*.json", "*.tmp", "*.lock"), "kind": "age", "param": 30,
      "keep": "30 天", "why": "沒有程式寫入也沒有讀者，只清各機留下的舊檔"},
+    {"dir": "old-test-snap", "patterns": ("*.json", "*.tmp"), "kind": "age", "param": 7,
+     "keep": "7 天", "why": "舊版 coding-guard 的改前快照，寫入者已拔掉、沒有讀者；只清各機留下的舊檔"},
     {"dir": "git-launchers", "patterns": ("*.json",), "kind": "age", "param": 7,
      "keep": "7 天", "why": "收尾不讀這些標記，只清各機留下的舊檔"},
     {"dir": "ups-sentinel", "patterns": ("*.json",), "kind": "age", "param": 7,
@@ -526,6 +529,18 @@ def prune_workflow_records(wf: Optional[Path] = None, current_sid: str = "", now
 # ─── User Extract Worker Spawning ──────────────────────────────────────
 
 
+def _server_extracts(cwd: str) -> bool:
+    """這台有記憶伺服器（RemoteServer）且 mode 是 full：萃取交給伺服器（SessionEnd 把 pending_user_extract 組成
+    job/extract_hint 送過去），本機不派 user-extract-worker。observe／decide 與沒設伺服器照今天。讀設定出錯當沒有。"""
+    try:
+        from lib.server_proxy import RemoteServer, get_proxy
+        proxy = get_proxy(cwd)
+        return isinstance(proxy, RemoteServer) and proxy.mode() == "full"
+    except Exception as e:
+        _atom_debug_error("user_extract:server_mode", e)
+        return False
+
+
 def _maybe_spawn_user_extract_worker(
     session_id: str, state: Dict[str, Any], config: Dict[str, Any],
 ) -> bool:
@@ -550,6 +565,8 @@ def _maybe_spawn_user_extract_worker(
         return False
 
     cwd = state.get("session", {}).get("cwd", "")
+    if _server_extracts(cwd):   # pending_user_extract 留著，SessionEnd 組成摘要送伺服器
+        return False
     user_id = state.get("user_identity", {})
     user = user_id.get("user") or get_current_user()
 

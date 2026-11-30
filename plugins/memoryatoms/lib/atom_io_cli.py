@@ -13,12 +13,16 @@ Schema:
   有敘事型日期就拒（KNOWLEDGE_LINE_NO_NARRATIVE_DATE，判式 lib/narrative_date，與 write_atom 同一份）。
   realm_check：{scope?, project_cwd, title, triggers, knowledge, actions, domain, scope_reason?} → scope=org 走 check_org_write，
   shared 直接放行，其餘走 check_global_write。scrub：{text} → extra.text（去專案名／路徑／「此專案」）。
+  deidentify_quote：{text, cwd?, layer: global|org} → extra:{quote: str|null, reason: "ok"|"residual"|"empty"|"bad_layer"}。
   sensitive_check：{title, triggers, knowledge, actions, provenance, quote, not_sensitive?} → 個人隱私敏感資訊閘（lib/sensitive_gate）；
   字眼命中且帶了 not_sensitive 理由 → 放行並留稽核 op=sensitive_declared。
   stdout: WriteResult.to_dict()  (single-line JSON)
   exit code: 0=ok, 1=error
 
 write_raw / write_index_full 額外參數：caller 端傳 file_path (str)、content (str)。
+write_raw 的 op=atom_promote 先問 lib/server_proxy：有設記憶伺服器就只送晉升請求、不寫卡（回 ok=False、error 是「已送出」那句）。
+promote_request：{file_path, to, execute} → {ok:True, extra:{server, message}}。toolAtomPromote 判門檻之前先問這裡：
+  有設記憶伺服器 → server=True、晉升交伺服器判（execute 才排請求），message 是給使用者的那句；沒設 → server=False，照今天本機判。
 
 build / append：server.js toolAtomWrite 的內容構造
 與 append 拼接統一走 py 單一實作（js buildAtomContent / 自拼 splice 退役為
@@ -325,6 +329,7 @@ def create_atom(payload: dict) -> WriteResult:
     return WriteResult(
         ok=True, path=file_path,
         extra={"content": content, "index_ok": ir.ok, "index_error": ir.error,
+               "index_lock": (ir.extra or {}).get("index_lock"),   # 鎖逾時照寫的訊號，MCP 回覆要帶出來提醒補回
                "op": "create", "atom": index["slug"], "path": str(file_path),
                "supersedes": list(sup)},
     )
@@ -416,6 +421,33 @@ def search_atoms(payload: dict) -> WriteResult:
     return WriteResult(ok=True, extra=result)
 
 
+def _promote_via_server(payload: dict):
+    """atom_promote 的寫入（MCP server.js 走 write_raw op=atom_promote）先問 ServerProxy：
+    有設記憶伺服器 → 排一筆晉升請求、本機不寫，回 ok=False 帶「已送出」那句（Node 端就不再記晉升、不印已晉升）；
+    沒設 → None，照今天直接寫。"""
+    cwd = payload.pop("cwd", None)   # 這場的專案目錄（判排除名單用）；write_raw 不認這個鍵，先拿掉
+    if payload.get("op") != "atom_promote":
+        return None
+    from .server_proxy import promote_via_server
+    sent = promote_via_server(payload["file_path"], payload.get("content", ""), cwd)
+    return WriteResult(ok=False, path=payload["file_path"], error=sent, audit_id=_gen_audit_id(),
+                       extra={"promote_request": "sent"}) if sent else None
+
+
+def _promote_request(payload: dict) -> WriteResult:
+    """手動晉升判門檻之前先問：這台有沒有記憶伺服器（唯一判斷處：呼叫端 isinstance 一次）。
+    這場的專案在本機排除名單裡（ExcludedServer）＝這場不連伺服器，照今天本機判、本機改。"""
+    from .server_proxy import RemoteServer, get_proxy, promote_text, request_promote_text
+    path = Path(payload["file_path"])
+    cwd = payload.get("cwd")   # 這場的專案目錄：不帶就以行程 cwd（程式碼根）判，永遠不會判成排除
+    proxy = get_proxy(cwd)
+    if not isinstance(proxy, RemoteServer) or proxy.excluded_project:
+        return WriteResult(ok=True, path=path, extra={"server": False})
+    to = str(payload["to"])
+    text = request_promote_text(path, to, cwd) if payload.get("execute") else promote_text(path, to, queued=None)
+    return WriteResult(ok=True, path=path, extra={"server": True, "message": text})
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read())
@@ -437,7 +469,9 @@ def main() -> int:
             result = write_index_full(**payload)
         elif action == "write_raw":
             payload["file_path"] = Path(payload["file_path"])
-            result = write_raw(**payload)
+            result = _promote_via_server(payload) or write_raw(**payload)
+        elif action == "promote_request":
+            result = _promote_request(payload)
         elif action == "build":
             # existing_path：MCP replace 帶既有檔路徑 → 檔頭以舊卡為底（atom_io.carry_replace_header，與 py write_atom 同一份）
             existing_path = payload.pop("existing_path", None)
@@ -493,6 +527,13 @@ def main() -> int:
             # 去專案細節：{text} → {extra:{text}}；candidate_global／org 改寫前用
             from .realm_gate import scrub_project_details
             result = WriteResult(ok=True, extra={"text": scrub_project_details(str(payload.get("text") or ""))})
+        elif action == "deidentify_quote":
+            # 呼叫者傳的 quote 寫 global／org 前去專案名：{text, cwd?, layer} → extra:{quote: str|null, reason}
+            # （去不乾淨 quote=null，呼叫端丟掉 quote、卡照寫；判式單源 lib/realm_gate.deidentify_quote）
+            from .realm_gate import deidentify_quote
+            q, why = deidentify_quote(str(payload.get("text") or ""), cwd=payload.get("cwd") or None,
+                                      layer=str(payload.get("layer") or ""))
+            result = WriteResult(ok=True, extra={"quote": q, "reason": why})
         elif action == "search":
             result = search_atoms(payload)
         elif action == "source":

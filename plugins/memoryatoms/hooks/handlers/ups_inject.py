@@ -60,7 +60,8 @@ def _append_injection_turn_log(
     used_tokens: int, config: Dict[str, Any], **extra: Any,
 ) -> None:
     """每 turn 一行落 Logs/injection-turns.jsonl：{at, session_id, turn_seq, ok, fallback,
-    skip, cold, redundant, dropped, used_tokens, limit, cards, ＋extra（最終裁切統計、輸出字元數）}。
+    skip, cold, redundant, dropped, used_tokens, limit, cards, ＋extra（最終裁切統計、輸出字元數、
+    vector_only＝送出的卡裡只靠向量才找到的張數，只在設了記憶伺服器時記）}。
     cards＝本回合每張卡 [{name, source（trigger／vector／bm25／related…）, form}]，不寫 path（不洩本機路徑）；
     超過 _TURN_LOG_CARDS_CAP 張只留前面的，另記 cards_truncated＝丟掉幾張。
     以「最終送達」為準：form 看 form_final（裁切後），沒有就看 form。state 的 injection_log
@@ -656,11 +657,15 @@ def assemble_injection(
     # 曝光（ReadHits）、回合注入 log、送達名單 → 等最終裁切後由 reconcile_injection_after_trim
     # 以「實際送出」提交；這裡只留待結算資料（記錄物件與 injection_log 共用，結算時就地改 form_final）。
     if inject_records:
-        state["_turn_inject_pending"] = {
+        pending = {
             "turn": int(state.get("turn_seq", 0)) + 1,
             "records": inject_records,
             "used_tokens": acct["used"],
         }
+        from wg_atoms_vector import server_configured   # 只給記憶伺服器看的記帳：沒設伺服器不記（回合 log 形狀同沒有本機制時）
+        if server_configured(str((state.get("session") or {}).get("cwd") or "") or None):
+            pending["vector_only"] = list((caches or {}).get("vector_only") or [])   # 搜尋段算的「只靠向量才找到」的卡名
+        state["_turn_inject_pending"] = pending
 
     return newly_injected, atom_source_dirs
 
@@ -733,9 +738,12 @@ def reconcile_injection_after_trim(
 
         _emit_usefulness_hints(config, [r for r in records if r.get("name") in set(survivors)])
         out_chars = len("\n".join(final_lines or []))
+        # 只靠向量才找到的卡（觸發詞與 BM25 都沒命中）真的送出了幾張：兩週後回頭判語意搜尋值不值它的耗時
+        # 沒設記憶伺服器（pending 沒這鍵）不記這欄
+        extra = ({"vector_only": len(set(pending["vector_only"]) & set(survivors))} if "vector_only" in pending else {})
         _append_injection_turn_log(
             session_id, int(pending.get("turn", 0)), records, int(pending.get("used_tokens", 0)),
-            config, out_chars=out_chars, delivered=len(survivors),
+            config, out_chars=out_chars, delivered=len(survivors), **extra,
         )
         return survivors
     except Exception as e:  # noqa: BLE001 — 記帳不得影響注入輸出

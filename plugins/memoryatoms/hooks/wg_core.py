@@ -26,6 +26,10 @@ from wg_lazy_re import lazy_re  # 模組層樣式第一次用到才編譯（HOOK
 # CLAUDE_DIR＝使用者資料根（memory、workflow、config、Logs）：WG_CLAUDE_DIR 可覆蓋，未設＝家目錄 ~/.claude。
 # CODE_DIR＝程式碼根（hooks、lib、tools）：一律由本檔位置推，不吃 WG_CLAUDE_DIR、不看家目錄。
 CODE_DIR = Path(__file__).resolve().parents[1]
+# 程式碼根也進 sys.path：`from lib.x import …`（lib 套件）在安裝版與插件版都解析到本樹那份、同一行程只一份模組。
+# 不放的話 `lib` 會被環境裡別的同名資料夾（例：pywin32 的 win32/lib）當成命名空間套件，lib.x 全載不到；要在任何 lib. 匯入之前放。
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
 sys.path.insert(0, str(CODE_DIR / "lib"))
 from project_root import claude_config_dir, claude_data_dir, vector_service_port  # noqa: E402,F401  資料根與向量服務埠的唯一算法（tools 也呼叫它）
 from degraded import notify as degraded_notify  # noqa: E402  缺詞表、缺設定的開場紅字唯一出處
@@ -1993,8 +1997,8 @@ def log_promotion_audit(action: str, atom: str, **fields: Any) -> None:
         _atom_debug_error("promotion:audit_append", e)
 
 
-def log_promotion_heartbeat(scanned: int, min_gap_hours: float = 20.0) -> None:
-    """晉升掃描完成但無事件時落一筆 heartbeat（尾筆距今 < min_gap_hours 則跳過）。
+def log_promotion_heartbeat(scanned: int, min_gap_hours: float = 20.0, **fields: Any) -> None:
+    """晉升掃描完成但無事件時落一筆 heartbeat（尾筆距今 < min_gap_hours 則跳過）；fields 照寫進那一筆（如 decided_by）。
 
     週健檢鮮度檢查以 _promotion_audit.jsonl 最後一筆 ts 判斷管線死活；
     沒有 heartbeat 時「長期無晉升事件」與「管線靜默停擺」不可分（誤報紅燈）。
@@ -2015,7 +2019,7 @@ def log_promotion_heartbeat(scanned: int, min_gap_hours: float = 20.0) -> None:
                 break
         except OSError:
             pass  # 檔不存在 → 首筆 heartbeat 直接寫
-        log_promotion_audit("heartbeat", "-", scanned=scanned)
+        log_promotion_audit("heartbeat", "-", scanned=scanned, **fields)
     except Exception as e:
         _atom_debug_error("promotion:heartbeat", e)
 
@@ -2314,6 +2318,43 @@ def check_memory_path_block(
     return (
         i18n.t("hook.wg_core.guardian_atomfunnelblock_writing_editing", fp_str=fp_str)
     )
+
+
+def check_memory_root_layout(tool_name: str, tool_input: Dict[str, Any], cwd: str = "",
+                             config: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """記憶根允許清單閘（lib/memory_layout）：Write／Edit／NotebookEdit／Bash／PowerShell 的寫入目標落在某一層記憶根下、
+    根下那一段不在允許清單、而且那一段還不存在（＝要在記憶根新增項目）→ 回 deny 訊息。
+    開關 memory_root_layout.enabled：true 才開（出廠關；設定沒寫這段也是關），關著一律放行；config 省略＝load_config()。
+    已存在的清單外項目不擋（舊專案可能還在用），由健檢（atom-health-check／health-weekly）列紅追到搬走。
+    寫入目標判不出（UNKNOWN:）的不擋；清單模組載不進來 → stderr 一行、放行。"""
+    section = (load_config() if config is None else config).get("memory_root_layout")
+    if not (isinstance(section, dict) and section.get("enabled") is True):
+        return None
+    if tool_name in ("Bash", "PowerShell"):
+        if "memory" not in ((tool_input.get("command", "") or "") + cwd).lower():   # 便宜的前篩：沒提到記憶樹就不解析指令
+            return None
+    elif tool_name in ("Write", "Edit", "NotebookEdit"):
+        fp = tool_input.get("file_path", "") or tool_input.get("notebook_path", "") or ""
+        if "memory" not in fp.lower():
+            return None
+    else:
+        return None
+    try:
+        from memory_layout import memory_root_of, stray_entry
+    except ImportError as e:
+        print(f"[memory-layout] guard skipped, lib/memory_layout unavailable: {e}", file=sys.stderr)
+        return None
+    for target in write_paths_from_tool(tool_name, tool_input, cwd or None):
+        if target.startswith(_WRITE_TARGET_UNKNOWN):
+            continue
+        top = stray_entry(target)
+        if top is None:
+            continue
+        root, _layer = memory_root_of(target)
+        if (root / top).exists():
+            continue
+        return i18n.t("hook.wg_core.guardian_memoryrootblock", path=target, name=top)
+    return None
 
 
 # ─── Cross-Realm Write Guard ──────────────
@@ -3303,6 +3344,14 @@ def write_sources_from_tool(tool_name: str, tool_input: Dict[str, Any], cwd: Opt
 # 規則 DOT_GIT_PATH_NOT_GIT_CALL：路徑裡的 `.git`（`ls repo/.git/hooks`）不是在叫 git，不算 git 字樣
 _GIT_WORD_RE = lazy_re(r"(?<!\.)\bgit(?:\.exe)?\b", re.IGNORECASE)
 _GIT_REPO_ENV_RE = lazy_re(r"\bGIT_(?:DIR|WORK_TREE|COMMON_DIR)\b")
+# 規則 GIT_WORD_IN_OUTPUT_ARGS：段首就是這些（只把參數印出來或拿來讀）的段，參數裡的 git 字樣不是在叫 git
+_OUTPUT_ONLY_CMDS = frozenset({"echo", "printf", "ls", "cat", "grep", "head", "tail", "type", "which", "wc"})
+# 整條有這些就一個都不豁免：命令／行程替換、heredoc、$'…' 與 ${…引號…}（切段可能和 shell 不同）、$_（上個命令的最後一個參數）、改 PATH
+_GIT_WORD_NO_EXEMPT_RE = lazy_re(r"\$\(|`|[<>]\(|(?<!<)<<(?!<)|\$'|\$\{[^}]*[\"']|\$\{?_(?!\w)|\bPATH\+?=")
+# 任一段段首是這些（或 shell 保留字）也一個都不豁免：整組輸出可以再導走的流程控制與群組、會改命令名指向／輸出去向或重跑字串的
+_GIT_WORD_NO_EXEMPT_HEADS = frozenset({"case", "for", "select", "function", "coproc", "}", "fi", "done", "esac",
+                                       "eval", "source", ".", "alias", "hash", "enable", "trap", "exec", "fc", "history"})
+_NULL_REDIRECT_RE = lazy_re(r"\d*>>?(?:&\d+|&-|/dev/null)|&>>?/dev/null")
 
 
 def _in_root_realm(path: str) -> bool:
@@ -3327,13 +3376,79 @@ def _git_arg_reaches_root(arg: str, repo: str) -> bool:
     return r == _WRITE_TARGET_UNKNOWN or (r is not None and _in_root_realm(r))
 
 
-def _root_git_segments(scan: _Scan, cmd: str) -> Optional[List[List[str]]]:
+def _output_only(words: Optional[List[str]]) -> bool:
+    """段首就是只輸出命令、沒有寫到檔的重導向（/dev/null、2>&1 可以）、不是 printf -v（把字串存進變數）。"""
+    if not words or words[0] not in _OUTPUT_ONLY_CMDS:
+        return False
+    if words[0] == "printf" and any(w.startswith("-v") for w in words[1:]):
+        return False
+    for i, w in enumerate(words[1:], 1):
+        if ">" in w and not _NULL_REDIRECT_RE.fullmatch(w) and not (
+                re.fullmatch(r"\d*>>?|&>>?", w) and i + 1 < len(words) and words[i + 1] == "/dev/null"):
+            return False
+    return True
+
+
+def _git_word_pieces(cmd: str) -> Tuple[int, str]:
+    """規則 GIT_WORD_IN_OUTPUT_ARGS：git 字樣（註解行除外）照段數（引號外的 ; & | 換行切開，同 _shlex_segments），
+    回 (要算的個數, 第一個有要算的 git 字樣、段首卻不是 git 的段原文)。不算的：那段 _output_only，管線後面也都是
+    （輸出只到終端機；`echo '… git commit' | sh` 照算）。整條有 _GIT_WORD_NO_EXEMPT_RE、任一段段首是 shell 保留字或
+    _GIT_WORD_NO_EXEMPT_HEADS、任一個字是括號開頭或 () 結尾（子 shell、函式定義）→ 每個都算。"""
+    import shlex
+    from wg_release_rules import SHELL_PREFIX_KEYWORDS, _unquoted_pieces, strip_comment_lines
+    text = strip_comment_lines(cmd).replace("\r\n", "\n").replace("\r", "\n")
+    pieces = _unquoted_pieces(text)
+    if pieces is None:                                   # 剝掉註解行後引號不完整：註解行其實在引號裡，照原文數
+        return len(_GIT_WORD_RE.findall(cmd)), ""
+    raw: List[Tuple[str, str]] = []                      # (原文, 後面接的分隔字元)
+    pos = 0
+    for p in pieces:
+        pos += len(p)
+        sep = text[pos] if pos < len(text) else ""
+        pos += 1
+        if raw and raw[-1][1] == "&" and (raw[-1][0].endswith((">", "<")) or p.startswith(">")):
+            p = raw.pop()[0] + "&" + p                   # 2>&1、>&2、&> 是重導向，不是背景執行的 &：接回同一段
+        raw.append((p, sep))
+    segs: List[Tuple[str, Optional[List[str]], str]] = []    # (原文, 斷好的字；斷不了 None, 後面接的分隔字元)
+    for p, sep in raw:
+        try:
+            words: Optional[List[str]] = shlex.split(p, posix=True)
+        except ValueError:
+            words = None
+        segs.append((p, words, sep))
+    exempt = not _GIT_WORD_NO_EXEMPT_RE.search(cmd) and not any(
+        words is None or (words and (words[0] in SHELL_PREFIX_KEYWORDS or words[0] in _GIT_WORD_NO_EXEMPT_HEADS))
+        or any(w.startswith(("(", ")")) or w.endswith("()") for w in words or ())
+        for _, words, _ in segs)
+    live, stray = 0, ""
+    for k, (p, words, _) in enumerate(segs):
+        n = len(_GIT_WORD_RE.findall(p))
+        if not n or (exempt and _output_stays_on_screen(segs, k)):
+            continue
+        live += n
+        head = list(words or ())
+        while head and head[0] in SHELL_PREFIX_KEYWORDS:  # 段首認法同整條切段（_shlex_segments、_git_segments_readonly）
+            head.pop(0)
+        name = head[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() if head else ""
+        if not stray and name not in ("git", "git.exe"):
+            stray = p.strip()
+    return live, stray
+
+
+def _output_stays_on_screen(segs: List[Tuple[str, Optional[List[str]], str]], k: int) -> bool:
+    """第 k 段和它管線後面的段都 _output_only：輸出只到終端機。|| 不是管線（切出來是 | 、空段、|）。"""
+    while k < len(segs) and _output_only(segs[k][1]):
+        if segs[k][2] != "|" or (k + 1 < len(segs) and segs[k + 1][0] == "" and segs[k + 1][2] == "|"):
+            return True
+        k += 1
+    return False
+
+
+def _root_git_segments(scan: _Scan, cmd: str, git_words: int) -> Optional[List[List[str]]]:
     """規則 GIT_READONLY_SUBCMD 的範圍：只判 repo 在根層的 git 段（repo 用掃描器的 cd／-C 追蹤推；推不出、參數碰到根層也算）。
-    掃描器看不全 → None（照舊整條判）：有命令替換、git 字樣（註解行除外）比掃描器認到的 git 段多（eval、bash -c、xargs、heredoc 裡）、
-    GIT_DIR／GIT_WORK_TREE 改了 repo 位置。"""
-    from wg_release_rules import strip_comment_lines
-    if (re.search(r"\$\(|`", cmd) or _GIT_REPO_ENV_RE.search(cmd)
-            or len(_GIT_WORD_RE.findall(strip_comment_lines(cmd))) > len(scan.gits)):
+    掃描器看不全 → None（照舊整條判）：有命令替換、要算的 git 字樣（git_words，_git_word_pieces 算的）比掃描器認到的
+    git 段多（eval、bash -c、xargs、heredoc 裡）、GIT_DIR／GIT_WORK_TREE 改了 repo 位置。"""
+    if re.search(r"\$\(|`", cmd) or _GIT_REPO_ENV_RE.search(cmd) or git_words > len(scan.gits):
         return None
     return [args for repo, args in scan.gits
             if repo is None or _in_root_realm(repo) or any(_git_arg_reaches_root(a, repo) for a in args)]
@@ -3371,16 +3486,20 @@ def check_cross_realm_bash(
     # ls-files、cat-file…）、且算得出的寫入目標沒有落在根層核心路徑（重導到 scratchpad 可以）→ 放行；
     # 任一目標在根層、任一段 git 會寫 → 照擋並留 guard-crossrealm.jsonl；目標判不出（UNKNOWN、PowerShell 換過目錄的相對目標）
     # → 放行並留帳（規則 UNKNOWN_TARGET_LOGGED，event=unknown_allowed）。
-    # 「每段 git」只算 repo 在根層的（Bash：cd 到專案 repo 之後的 git archive 不算）；掃描器看不全就照舊每段都算
+    # 「每段 git」只算 repo 在根層的（Bash：cd 到專案 repo 之後的 git archive 不算）；掃描器看不全就照舊每段都算，
+    # 這時 git 字樣落在段首不是 git 的段（eval、bash -c、xargs、管給 sh 的 echo）整條切段判不到 → 照擋（stray）
     from wg_release_rules import git_readonly_verdict
     targets = _shell_write_paths(scan)
     unknown = [t for t in targets if t.startswith(_WRITE_TARGET_UNKNOWN)]
     root_targets = [t for t in targets if not t.startswith(_WRITE_TARGET_UNKNOWN)
                     and (_ROOT_CORE_PATH_RE.search(t) or _is_core_session(t) is True)]
-    git_segs = _root_git_segments(scan, cmd) if has_git and scan and not scan.ps else None
+    git_segs, stray = None, ""
+    if has_git and scan and not scan.ps:
+        git_words, stray = _git_word_pieces(cmd)
+        git_segs = _root_git_segments(scan, cmd, git_words)
     if git_segs is not None:
-        has_git = bool(git_segs)
-    verdict = git_readonly_verdict(cmd, root_targets, git_segs)
+        has_git, stray = bool(git_segs), ""          # 掃描器看得全：照它認到的 git 段判
+    verdict = git_readonly_verdict(cmd, root_targets, git_segs, stray)
     # PowerShell 的 Set-Location／Push-Location 不在寫入目標解析器的追蹤裡（bash 的 cd 有）：換過目錄的相對目標算不準，照舊擋
     ps_cd = tool_name == "PowerShell" and re.search(r"\b(?:Set-Location|Push-Location|sl|cd|chdir|pushd)\b", cmd, re.IGNORECASE)
     if not has_git and not root_targets and not ps_cd and verdict.owed:

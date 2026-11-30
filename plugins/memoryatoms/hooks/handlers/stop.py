@@ -209,6 +209,36 @@ def handle_stop(input_data: Dict[str, Any], config: Dict[str, Any]) -> None:
     if run is None:
         output_nothing()
         return
+    try:
+        _stop_steps(run)
+    finally:   # 每個出口（擋、放行、超時降級）之後都看一次；這回合排進佇列的卡片事件也一起算
+        _memory_server_flush(run)
+
+
+def _memory_server_flush(run: "_StopRun") -> None:
+    """有記憶伺服器時：這場距上次派送批 ≥ memory_server.flush_every_s，或佇列 ≥ flush_every_events 筆，才派背景行程送一批
+    （佇列空也送＝心跳，讓伺服器知道這場還連著）；沒到什麼都不做，只讀兩個小檔。hook 本身不碰網路（不變量 3）。
+    判斷在 lib/server_proxy.flush_due；沒設伺服器（LocalServer）與排除的專案直接回 0。
+    沒設伺服器（lib/server_config：只讀設定檔）連 lib/server_proxy 都不載。"""
+    try:
+        from lib.server_config import server_configured
+        if not server_configured():
+            return
+        from lib.server_proxy import FLUSH_EVERY_EVENTS_DEFAULT, FLUSH_EVERY_S_DEFAULT, get_proxy
+        ms = run.config.get("memory_server") or {}
+        session = run.state.get("session") or {}
+        get_proxy(run.input_data.get("cwd") or session.get("cwd")).submit_if_due(
+            run.session_id, started_at=str(session.get("started_at") or ""),
+            every_s=float(ms.get("flush_every_s", FLUSH_EVERY_S_DEFAULT)),
+            every_events=int(ms.get("flush_every_events", FLUSH_EVERY_EVENTS_DEFAULT)))
+    except Exception as e:   # 送批派不起來絕不擋收尾；事件留在佇列，下一個時機再送
+        _atom_debug_error("stop:memory_server_flush", e)
+        from degraded import server_step_failed   # lib/：畫面出一行（同一處一次）
+        server_step_failed("stop:memory_server_flush", e)
+
+
+def _stop_steps(run: "_StopRun") -> None:
+    """handle_stop 的閘序本體（見 handle_stop 的說明）。"""
     if not run.guard:
         _memory_only_stop(run)
         return
@@ -219,6 +249,7 @@ def handle_stop(input_data: Dict[str, Any], config: Dict[str, Any]) -> None:
     if _timed_out(i18n.t("hook.stop.lap_read_transcript")):
         return
     _collect_leftovers(run)
+    _temp_left_remind(run)
     if _timed_out(i18n.t("hook.stop.lap_leftover_ledger")):
         return
     if run.v6:
@@ -557,6 +588,84 @@ def _collect_leftovers(run: _StopRun) -> None:
                                          snapshot=state.get("git_snapshot") if v6 else None)
     except Exception as e:  # noqa: BLE001
         print(i18n.t("hook.stop.cleanup_failed", error=f"{type(e).__name__}: {e}"), file=sys.stderr)
+
+
+TEMP_LEFT_RULE = "TEMP_ARTIFACTS_LEFT_REMIND"
+TEMP_LEFT_KINDS = ("dir", "worktree", "repo")   # 單一檔不提醒（scratchpad 的檔由 Claude Code 自己清）
+TEMP_LEFT_SHOWN_MAX = 8
+
+
+def _temp_area_roots(cwd: str) -> set:
+    """允許放暫存的區域的根本身（mkdir -p 建出來的落點不是暫存）：ClaudeWork、ClaudeWork\\t、系統 %TEMP% 與其下 claude、
+    資料根與專案的 memory/_staging。回去重鍵（aec_ledger.entry_key）集合。"""
+    import tempfile
+    from wg_core import CLAUDE_DIR
+    from wg_work_temp_cleanup import TEMP_SUBDIR, default_work_root
+    work = default_work_root()
+    roots = [work, work / TEMP_SUBDIR, Path(tempfile.gettempdir()), Path(tempfile.gettempdir()) / "claude",
+             Path(CLAUDE_DIR) / "memory" / "_staging"]
+    if cwd:
+        roots.append(Path(cwd) / ".claude" / "memory" / "_staging")
+    return {aec_ledger.entry_key({"path": str(r)}) for r in roots}
+
+
+def _temp_left_paths(session_id: str, cwd: str) -> List[str]:
+    """帳上本 session 建的資料夾、工作樹、臨時 repo 裡此刻還在的路徑。不算：暫存區的根本身（_temp_area_roots）、
+    session scratchpad 底下的（Claude Code 自己清）、
+    按過保留的、開場快照比對出來的（來源不明，可能是別的 session 建的）、repo 裡沒進版控也沒被 ignore 的新資料夾（多半是還沒 commit 的正式產出）。
+    還在不在照 aec_ledger.artifact_status 現場查（已進版控的不算）。"""
+    area_roots = _temp_area_roots(cwd)
+    pads = [aec_ledger.entry_key({"path": str(p)}) for p in aec_ledger.scratchpad_dirs(cwd, session_id)]
+    cache: Dict[str, Any] = {"sid": session_id, "busy_idx": []}   # 不需要「別的 session 在用」：預填空索引，省掉掃全部 state 檔
+    out: List[str] = []
+    for rec in aec_ledger.ledger_read(session_id):
+        path = str(rec.get("path") or "")
+        kind = str(rec.get("kind") or ("dir" if os.path.isdir(path) else "file"))
+        if kind not in TEMP_LEFT_KINDS or rec.get("decision") == "keep" or rec.get("source") == "snapshot":
+            continue
+        key = aec_ledger.entry_key(rec)
+        if key in area_roots or any(key == p or key.startswith(p + os.sep) for p in pads):
+            continue
+        st = aec_ledger.artifact_status(rec, cache)
+        if st["alive"] and st["where"] != "untracked":
+            out.append(path)
+    return out
+
+
+def _temp_left_remind(run: _StopRun) -> None:
+    """規則 TEMP_ARTIFACTS_LEFT_REMIND：帳上本場建的暫存資料夾／工作樹／臨時 repo 還在 → 提醒一行去刪，不擋。
+    給使用者看：這次收尾的出口帶一行（systemMessage）；給模型：排進提醒帳，下一個工具結果送（wg_overview.remind_queue）。
+    同一組清單本 session 只提醒一次（提醒帳的鍵＝規則名＋清單雜湊；送過或還排著都不再排）。
+    設定 aec.tempfile_remind.enabled=true 才跑（出廠關；設定沒寫這個鍵也是關）。"""
+    state, config, session_id, cwd = run.state, run.config, run.session_id, run.cwd
+    if not run.v6 or not ((config.get("aec") or {}).get("tempfile_remind") or {}).get("enabled", False):
+        return
+    try:
+        paths = _temp_left_paths(session_id, cwd)
+        if not paths:
+            return
+        import hashlib
+        from wg_overview import REMIND_PENDING_KEY, remind_hit, remind_queue, remind_sent_list
+        from wg_release_rules import remind_due
+        digest = hashlib.sha1("\n".join(sorted(aec_ledger.entry_key({"path": p}) for p in paths)).encode("utf-8")).hexdigest()
+        obj = f"templeft:{digest[:12]}"
+        queued = any(h.get("rule") == TEMP_LEFT_RULE and h.get("obj") == obj for h in state.get(REMIND_PENDING_KEY) or [])
+        if queued or not remind_due(remind_sent_list(state), TEMP_LEFT_RULE, obj):
+            return
+        listing = i18n.t("hook.stop.temp_left_sep").join(paths[:TEMP_LEFT_SHOWN_MAX])
+        if len(paths) > TEMP_LEFT_SHOWN_MAX:
+            listing += i18n.t("hook.stop.temp_left_more", count=len(paths))
+        fix = i18n.t("hook.stop.temp_left_fix")
+        line = i18n.t("hook.stop.temp_left_line", paths=listing, fix=fix)
+        _CHAIN_TAIL.append(line)
+        print(line, file=sys.stderr)
+        remind_queue(state, remind_hit(TEMP_LEFT_RULE, obj, i18n.t("hook.stop.temp_left_what", count=len(paths)),
+                                       i18n.t("hook.stop.temp_left_model_fix", fix=fix, paths=listing)))
+        append_guard_log("aec_tempfile", {"event": "remind", "rule": TEMP_LEFT_RULE, "session_id": session_id,
+                                          "turn_seq": run.turn_seq, "count": len(paths), "paths": paths[:TEMP_LEFT_SHOWN_MAX]})
+        write_state(session_id, state)
+    except Exception as e:  # noqa: BLE001  提醒排不進去不擋收尾，但出聲
+        print(i18n.t("hook.stop.temp_left_remind_failed", error=f"{type(e).__name__}: {e}"), file=sys.stderr)
 
 
 def _prepare_block_extras(run: _StopRun) -> None:

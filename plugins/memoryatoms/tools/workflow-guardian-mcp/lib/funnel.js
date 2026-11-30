@@ -2,15 +2,16 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
-const { TOOLS_DIR, CLAUDE_DIR, CODE_DIR, PYTHON_EXE, loadConfig, vectorServicePort } = require("./paths");
+const { TOOLS_DIR, CLAUDE_DIR, CODE_DIR, WORKFLOW_DIR, PYTHON_EXE, loadConfig, vectorServicePort } = require("./paths");
 const { crashLog } = require("./log");
 const { t } = require("./i18n");
 
 /** Run conflict-detector --mode=write-check.
- *  Returns Promise<{verdict, matches, detector_model, skipped, skip_reason, scope}>.
+ *  Returns Promise<{verdict, matches, detector_model, skipped, skip_reason, scope, similarity_unchecked?}>.
  *  Fail-open: on script error resolves to verdict=ok+skipped=true (do not block writes
- *  when detector infra is down). Longer timeout than write-gate (LLM is slower). */
-function execConflictDetector(content, scope, projectCwd, subdir, declared, title) {
+ *  when detector infra is down). Longer timeout than write-gate (LLM is slower).
+ *  layers：比對哪幾層（同寫卡查重的層，realm.dedupLayersFor）；本機向量關著、改問記憶伺服器時伺服器只在這幾層搜。 */
+function execConflictDetector(content, scope, projectCwd, subdir, declared, title, layers) {
   return new Promise((resolve) => {
     const scriptPath = path.join(TOOLS_DIR, "memory-conflict-detector.py");
     if (!fs.existsSync(scriptPath)) {
@@ -33,6 +34,9 @@ function execConflictDetector(content, scope, projectCwd, subdir, declared, titl
     }
     if (title) {
       args.push("--title", String(title));
+    }
+    if (Array.isArray(layers) && layers.length) {
+      args.push("--layers", layers.join(","));
     }
     // 輸出含 atom 名（中文）：不指定編碼時 Windows 子行程以 cp950 寫出，這裡再以 UTF-8 解讀就成亂碼；
     // 收齊 Buffer 再一次解碼，避免多位元組字元被 chunk 邊界切開。
@@ -121,9 +125,11 @@ function buildConflictReport({ slug, incomingTitle, incomingContent, matches, de
  *  Payload goes over stdin (script's no-args pipe mode) — no shell, no escaping
  *  surface. Fail-open on any infra error, but crashLog so the degradation is
  *  visible (可觀測性鐵律). */
-const GATE_OPT_KEYS = ["mode", "existing_path", "actions", "depends", "kind_hint", "skip_gate", "dedupe"];
+const GATE_OPT_KEYS = ["mode", "existing_path", "actions", "depends", "kind_hint", "skip_gate", "dedupe", "project_cwd", "secret"];
 
-/** opts：寫入分型（mode/existing_path/actions/depends/kind_hint/skip_gate）；只送有給的鍵，py stdin 讀同名鍵。 */
+/** opts：寫入分型（mode/existing_path/actions/depends/kind_hint/skip_gate）、去重宣告 dedupe、這次寫卡那場的 project_cwd
+ *  （本機向量關著時查重問記憶伺服器，py 用它判這場的專案）、secret（落 personal/<人>/secret/：接了伺服器就不送去比）；
+ *  只送有給的鍵，py stdin 讀同名鍵。 */
 function execWriteGate(content, classification, layers, title, opts) {
   return new Promise((resolve) => {
     const scriptPath = path.join(TOOLS_DIR, "memory-write-gate.py");
@@ -188,8 +194,11 @@ async function appendToIndex(memDir, atomName, relPath, triggers) {
 /** Trigger vector service incremental re-index (fire and forget, but surfaced:
  *  service down / non-2xx goes to crashLog — 可觀測性鐵律, no silent swallow).
  *  Route SYNC: tools/memory-vector-service/service.py POST /index/incremental
- *  (no body — handler just kicks a background incremental build). */
+ *  (no body — handler just kicks a background incremental build).
+ *  就緒旗標 workflow/vector_ready.flag 不在（本機向量服務沒在跑，或本機向量關著、語意搜尋問記憶伺服器）→ 不打本機埠：
+ *  沒有服務可叫，每寫一張卡在 crash log 多一行沒意義（同一面旗標 hooks/wg_atoms_vector._ensure_vector_ready 也看）。 */
 function triggerVectorReindex() {
+  if (!fs.existsSync(path.join(WORKFLOW_DIR, "vector_ready.flag"))) return;
   try {
     // 埠的單一算法在 paths.vectorServicePort（MIRROR py）：換資料根（WG_CLAUDE_DIR）就打那份資料根的服務
     const port = vectorServicePort();
@@ -290,9 +299,10 @@ function spawnAtomCli(action, payload) {
 }
 
 /** Atomic write through funnel: routes raw content via lib.atom_io.write_raw. */
-function funnelWriteRaw(filePath, content, source, op) {
+function funnelWriteRaw(filePath, content, source, op, cwd) {
   return spawnAtomCli("write_raw", {
     file_path: filePath, content, source, op: op || "raw",
+    ...(cwd && { cwd }),   // 只有 atom_promote 帶：py 端問記憶伺服器前判這場的專案在不在排除名單
   });
 }
 

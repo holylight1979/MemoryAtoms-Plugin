@@ -89,7 +89,7 @@ DEFAULTS: Dict[str, Any] = {
     # 組織層 repo 根的非記憶路徑：週用量截圖、組織工具（tools/）、組織設定（config/，例 AD 群組對照表 config/roles.json）。
     # 沒列的路徑出現在上游提交裡，自動拉取會當非記憶提交停住；改這份要連 workflow/config.json 的同名清單一起改（那份整份蓋過這裡）
     "org_extra_pathspecs": ["usage-snapshots", "tools", "config"],
-    "exclude": ["**/*.access.json", "memory/_meta/**"],
+    "exclude": ["**/*.access.json", "**/_atom_index.json.lock", "memory/_meta/**"],   # 鎖檔是各機自己的，沒補 .gitignore 的舊 repo 也不能被收割帶上去
     "timeout_s": 60,
     "pull": {"enabled": True, "fetch_timeout_s": 20, "cooldown_s": 600},
 }

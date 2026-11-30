@@ -3,8 +3,8 @@ handlers/pre_tool_use.py — PreToolUse hook 入口
 
 一次工具呼叫依序過這些閘（每道閘一支 pre_tool_use_<事>.py，細節看各檔檔頭）：
   讀檔補帳 → 連鎖停手（chain）→ 提問閘（ask）→ MCP 改卡直接放行 → 子代理記憶注入 → feedback 路由提示（atom_format）
-  → 插件提示 → 記憶卡格式（atom_format）→ 記憶路徑／跨 realm 寫入 → 根層滲透（root_leak）→ 合併驅動（merge_driver）
-  → svn 中文路徑提醒（svn）→ 口令閘（commit_order）→ 驗證批次閘 → 隱私閘（privacy）→ 病形閘（smell）→ OverviewHub 寫入檢查（hub）
+  → 插件提示 → 記憶卡格式（atom_format）→ 記憶路徑 → 記憶根允許清單 → 跨 realm 寫入 → 根層滲透（root_leak）→ 合併驅動（merge_driver）
+  → svn 中文路徑提醒（svn）→ 口令閘（commit_order）→ 驗證批次閘 → 隱私閘（privacy）→ 驗證檔檔頭閘（wg_verify_header_gate）→ 暫存路徑閘（wg_temp_path_gate）→ 病形閘（smell）→ OverviewHub 寫入檢查（hub）
   → 連鎖快照（chain）→ 輸出。
 deny 一律走 pre_tool_use_chain._deny；裁判子 session 只走 handle_judge_pre_tool_use。
 """
@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Tuple
 
 from wg_core import (
     output_json, output_nothing,
-    check_memory_path_block,
+    check_memory_path_block, check_memory_root_layout,
     check_cross_realm_write, check_cross_realm_mcp_cmd, check_cross_realm_bash,
     read_state, read_state_status, write_state,
     _atom_debug_log, v6_enabled, guard_family_on,
@@ -37,6 +37,9 @@ _pre_v6_hub_warn = lazy_func("handlers.pre_tool_use_hub", "_pre_v6_hub_warn")
 _remind_later = lazy_func("handlers.pre_tool_use_hub", "_remind_later")
 check_merge_driver = lazy_func("handlers.pre_tool_use_merge_driver", "check_merge_driver")
 check_git_privacy = lazy_func("handlers.pre_tool_use_privacy", "check_git_privacy")
+check_verify_header = lazy_func("wg_verify_header_gate", "check")
+check_temp_path = lazy_func("wg_temp_path_gate", "check")
+check_scope_change_on_commit = lazy_func("handlers.pre_tool_use_scope_gate", "check_scope_change_on_commit")
 _smell_once_per_turn = lazy_func("handlers.pre_tool_use_smell", "_smell_once_per_turn")
 check_smell_gate = lazy_func("handlers.pre_tool_use_smell", "check_smell_gate")
 check_svn_encoding = lazy_func("handlers.pre_tool_use_svn", "check_svn_encoding")
@@ -230,8 +233,14 @@ def handle_pre_tool_use(input_data: Dict[str, Any], config: Dict[str, Any]) -> N
         _deny(input_data, config, deny_reason)
         return
 
-    if not guard:   # 守門家族關（插件版）：導回 atom_write 的寫入閘到此為止；跨層、版控、驗證、病形、OverviewHub、連鎖都不跑
+    if not guard:   # 守門家族關（插件版）：導回 atom_write 的寫入閘到此為止；記憶根清單、跨層、版控、驗證、病形、OverviewHub、連鎖都不跑
         _emit_warnings([plugin_warn] if plugin_warn else [], plugin_warn, plugin_ctx)
+        return
+
+    # 記憶根允許清單（lib/memory_layout）：在任一層記憶根新增清單外的項目 → 擋；開關 memory_root_layout.enabled（出廠關）
+    deny_reason = check_memory_root_layout(tool_name, tool_input, input_data.get("cwd", "") or "", config)
+    if deny_reason:
+        _deny(input_data, config, deny_reason)
         return
 
     # 根層敏感檔 + Bash 全域 MCP 變更：
@@ -296,6 +305,26 @@ def handle_pre_tool_use(input_data: Dict[str, Any], config: Dict[str, Any]) -> N
     if deny_reason:
         _deny(input_data, config, deny_reason)
         return
+
+    # 驗證檔檔頭閘（新增進 verify/ 的腳本前 40 行沒寫「守：<路徑>」→ deny，規則 VERIFY_HEADER_GUARD；判定在 hooks/wg_verify_header_gate.py，fail-open）
+    deny_reason = check_verify_header(tool_name, tool_input, _cwd, config)
+    if deny_reason:
+        _deny(input_data, config, deny_reason)
+        return
+
+    # 暫存路徑閘（--basetemp、TEMP 類環境變數、mkdir／New-Item、git worktree add 開到系統碟根層 → deny，規則 TEMP_PATH_OUTSIDE_WORKROOT；
+    # 判定在 hooks/wg_temp_path_gate.py，fail-open）
+    deny_reason = check_temp_path(tool_name, tool_input, _cwd, config)
+    if deny_reason:
+        _deny(input_data, config, deny_reason)
+        return
+
+    # 記憶範圍異動提交閘（暫存的 MemoryAtomsScope.json 範圍欄有異動、還沒確認 → deny；fail-open）
+    if tool_name in ("Bash", "PowerShell"):
+        deny_reason = check_scope_change_on_commit(str(tool_input.get("command") or ""), _cwd, tool_name)
+        if deny_reason:
+            _deny(input_data, config, deny_reason)
+            return
 
     # commit 前病形閘（新寫進的病 → deny；舊碼原本就有的只列出，跟其他提醒一起送）；同一回合同一個 repo 只擋一次
     deny_reason, smell_warn = check_smell_gate(tool_name, tool_input, _cwd, config) if v6 else (None, None)

@@ -51,11 +51,17 @@ try:
         KNOWLEDGE_BUDGET_BYTES as _BUDGET_DEFAULT,
         knowledge_style_warnings as _style_warnings,
         knowledge_sections_bytes as _knowledge_bytes,
+        slugify as _slugify,
+        SLUG_STEM_MAX_BYTES as _SLUG_MAX,
     )
 except Exception as _e:  # pragma: no cover
     print(f"[write-gate] lib.atom_spec unavailable, minimal fallback ({_e})",
           file=sys.stderr)
     _BUDGET_DEFAULT = 3072
+    _SLUG_MAX = 200
+
+    def _slugify(title):
+        return title or ""
 
     def _style_warnings(text):
         return []
@@ -420,6 +426,8 @@ DEDUPE_FORMS = (
     ("supersedes", t("cli.memory_write_gate.form_supersedes")),
     ("different", t("cli.memory_write_gate.form_different")),
 )
+DEDUPE_QUERY_TIMEOUT_S = 8   # 寫卡前查重複的向量查詢最多等幾秒：寫卡一場才幾次、重複卡的代價高，比每句話的 3 秒寬；
+                             # 小顯卡上長段知識（900 字）嵌入要 3 到 4 秒，3 秒會讓查重複整個失效而不出聲
 DEDUPE_CANDIDATES_MAX = 3   # 候選張數＝向量查詢 top_k：要逐張對照，3 張已涵蓋同主題的改名／拆卡，再多只是雜訊
 DEDUPE_EXCERPT_LINES = 2    # 每張節錄知識段前 2 行：認得出那張卡在講什麼就夠判；要細看 AI 自己開檔
 _DEDUPE_WHY_TEMPLATE = t("cli.memory_write_gate.why_template")   # 寫法範本裡的佔位字，照抄回來不算理由
@@ -542,22 +550,115 @@ def declaration_request(candidates: List[Dict[str, Any]], threshold: float, prob
     return "\n".join(lines)
 
 
+# 查重沒跑完的三種（check_dedup 的 verdict／similarity_kind；MCP 寫卡回覆照種類各一行，tools/workflow-guardian-mcp/lib/atom-tools.js gateLines）
+DEDUP_UNCHECKED = "unchecked"     # verdict：沒查重（照寫不擋，回覆帶「相似度檢查沒跑」那行）
+DEDUP_INCOMPLETE = "incomplete"   # verdict：沒命中，但送去的層有的伺服器沒收（回覆帶「相似度檢查沒跑完」那行，不當沒命中）
+SIMILARITY_FAILED = "failed"      # 本機向量關著、問記憶伺服器沒問到（沒設伺服器、這場不連、連不上、逾時、回錯）
+SIMILARITY_SECRET = "secret"      # secret 卡：接了記憶伺服器就不送去比（伺服器查重與伺服器那台的嵌入都不送）
+SIMILARITY_UNINDEXED = "unindexed"   # 送去的層裡伺服器沒收的（unindexed_layers）
+SECRET_REASON = "secret card is not sent to the memory server"
+
+
+def _dedup_match(results: List[Dict[str, Any]], threshold: float) -> Optional[Dict[str, Any]]:
+    """向量命中（依分數高到低）→ 最像那張的比對結果與候選卡；沒有、或最像的也沒到門檻回 None。本機路與伺服器路共用。"""
+    if not results:
+        return None
+    top = results[0]
+    score = top.get("score", 0)
+    if score < threshold:
+        return None
+    return {
+        "atom_name": top.get("atom_name", ""),
+        "score": round(score, 3),
+        "text_preview": top.get("text", "")[:80],
+        "verdict": "duplicate" if score > 0.95 else "similar",
+        "candidates": _dedupe_candidates(results, threshold),
+    }
+
+
+def _server_proxy(project_cwd: Optional[str]) -> Any:
+    """這次寫卡那場的 ServerProxy（lib/server_proxy；cwd＝atom_write 的 project_cwd，沒給用本行程 cwd）。
+    載不到回 None：照今天走本機向量服務，stderr 一行。"""
+    try:
+        from lib.server_proxy import ServerProxy
+        return ServerProxy.from_config(CLAUDE_DIR, cwd=project_cwd)
+    except Exception as e:  # noqa: BLE001
+        print(f"[write-gate] memory server proxy unavailable ({type(e).__name__}: {e}); dedup uses the local vector service",
+              file=sys.stderr)
+        return None
+
+
+def _server_configured() -> bool:
+    """這台接了記憶伺服器（組織層 config/memory-server.json 有 host）：本機向量服務的嵌入也走伺服器那台
+    （tools/ollama_client.effective_backends 同一個判法）。讀不到當沒接（照今天）。"""
+    try:
+        from lib.server_proxy import read_server_config
+        return read_server_config(CLAUDE_DIR) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _remote_dedup(proxy: Any, content: str, layers: Optional[List[str]], threshold: float) -> Optional[Dict[str, Any]]:
+    """本機向量關著：查重問記憶伺服器 /vector/similar（同樣只比 layers；客端等 DEDUPE_QUERY_TIMEOUT_S）。
+    要 2×DEDUPE_CANDIDATES_MAX 張，命中換回本機層名、補上本機檔，本機沒有的那張丟掉（lib/server_proxy.local_card_files），
+    候選照舊最多 DEDUPE_CANDIDATES_MAX 張；purpose=dedup（伺服器期限 7 秒）。沒問到或失敗 → {verdict: unchecked}；
+    這張要寫進去的那層（lib/server_proxy.write_target_layer）伺服器沒收 → 比對結果多帶 incomplete_layers（沒命中時 verdict:
+    incomplete）。都照寫不擋，寫卡回覆各帶一行（不再悄悄當沒重複）。"""
+    from lib.server_proxy import VECTOR_PURPOSE_DEDUP, write_target_layer
+    layers = list(layers or ["global"])
+    answer = proxy.vector_similar(content, layers=layers, top_k=2 * DEDUPE_CANDIDATES_MAX,
+                                  timeout_s=DEDUPE_QUERY_TIMEOUT_S, purpose=VECTOR_PURPOSE_DEDUP)
+    if answer.reason:
+        write_audit_log("dedup_skipped_remote", content, 0, error=answer.reason[:120])
+        print(f"[write-gate] dedup skipped: {answer.reason}", file=sys.stderr)
+        return {"verdict": DEDUP_UNCHECKED, "similarity_kind": SIMILARITY_FAILED, "reason": answer.reason}
+    match = _dedup_match([h for h in answer.hits if h.get("score", 0) >= threshold], threshold)
+    target = write_target_layer(layers)
+    if target not in answer.unindexed:
+        return match
+    print(f"[write-gate] dedup incomplete: memory server has not indexed {target}", file=sys.stderr)
+    return {**(match or {"verdict": DEDUP_INCOMPLETE}), "incomplete_layers": [target]}
+
+
+def similarity_note(dedup: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """check_dedup 的結果 → (查重沒跑完的種類, 原因一句)；跑完了回 ("", "")。evaluate 把它放進 similarity_kind／similarity_unchecked。"""
+    if not dedup:
+        return "", ""
+    if dedup.get("verdict") == DEDUP_UNCHECKED:
+        return str(dedup.get("similarity_kind") or SIMILARITY_FAILED), str(dedup.get("reason") or "?")
+    if dedup.get("incomplete_layers"):
+        return SIMILARITY_UNINDEXED, ", ".join(dedup["incomplete_layers"])
+    return "", ""
+
+
 def check_dedup(
     content: str,
     config: Dict[str, Any],
     layers: Optional[List[str]] = None,
     title: str = "",
+    project_cwd: Optional[str] = None,
+    secret: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Check for duplicate knowledge via Vector Service. Returns match info or None.
 
     layers：只跟這幾層比（global + 當前專案自己的層）。不傳 = 全庫比對，會撞到
     別的專案／別人 personal 層的 atom（寫入者根本不能 append 到那裡）。
     title：指標卡（見 is_pointer_title）門檻提高，避免導讀卡撞內容卡。
+    本機向量關著（vector_search.client_vector；接了記憶伺服器的預設）→ _remote_dedup（問伺服器）；
+    開著照今天打本機向量服務（服務沒回應回 None、audit＋stderr 一行）。project_cwd：這次寫卡那場的專案（判 ServerProxy）。
+    secret（落點 personal/<人>/secret/）且接了記憶伺服器 → 不比（伺服器查重、伺服器那台的嵌入都不送），回 verdict=unchecked。
     """
     full_cfg = layered_config(CONFIG_PATH)
-    port = vector_service_port(full_cfg if isinstance(full_cfg, dict) else {})
+    full_cfg = full_cfg if isinstance(full_cfg, dict) else {}
+    port = vector_service_port(full_cfg)
 
     dedup_threshold = dedup_threshold_for(config, title)
+    if secret and _server_configured():
+        write_audit_log("dedup_skipped_secret", "", 0)   # 不留內容節錄
+        return {"verdict": DEDUP_UNCHECKED, "similarity_kind": SIMILARITY_SECRET, "reason": SECRET_REASON}
+    proxy = _server_proxy(project_cwd)
+    if proxy is not None and not proxy.local_vector_on(full_cfg.get("vector_search") or {}):
+        return _remote_dedup(proxy, content, layers, dedup_threshold)
 
     try:
         query: Dict[str, Any] = {"q": content, "top_k": DEDUPE_CANDIDATES_MAX, "min_score": dedup_threshold}
@@ -566,24 +667,9 @@ def check_dedup(
         params = urllib.parse.urlencode(query)
         url = f"http://127.0.0.1:{port}/search?{params}"
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=DEDUPE_QUERY_TIMEOUT_S) as resp:
             results = json.loads(resp.read())
-
-        if not results:
-            return None
-
-        top = results[0]
-        score = top.get("score", 0)
-        if score < dedup_threshold:
-            return None
-
-        return {
-            "atom_name": top.get("atom_name", ""),
-            "score": round(score, 3),
-            "text_preview": top.get("text", "")[:80],
-            "verdict": "duplicate" if score > 0.95 else "similar",
-            "candidates": _dedupe_candidates(results, dedup_threshold),
-        }
+        return _dedup_match(results, dedup_threshold)
     except Exception as e:
         # Vector service unavailable — fail-open skip dedup，但必留訊號（可觀測性鐵律）
         write_audit_log("dedup_skipped_service_down", content, 0, error=str(e)[:120])
@@ -657,6 +743,8 @@ def evaluate(
     kind_hint: Optional[str] = None,
     skip_gate: bool = False,
     dedupe: Any = None,
+    project_cwd: Optional[str] = None,
+    secret: bool = False,
 ) -> Dict[str, Any]:
     """Main Write Gate evaluation. Returns decision dict.
 
@@ -669,9 +757,13 @@ def evaluate(
     need_declaration=true、candidates[]、reason 列候選與三種寫法）；收 → audit dedupe_declared，same 回 action=append＋append_to{atom_name,layer}，
     supersedes／different 照常往下判，結果帶 dedupe_declared{verdict,of,why,score}（of 不在候選、在比對層找到的卡 score=None）。
     沒命中仍給：same／supersedes 照宣告走（of 找不到 → 拒寫並說明，不另建新卡）；different 或形狀不對 → dedupe_note。
+    project_cwd：這次寫卡那場的專案（本機向量關著時查重問記憶伺服器，判 ServerProxy 用）；secret：落點是 personal/<人>/secret/。
+    查重沒跑完（本機向量關著伺服器沒問到、secret 卡、伺服器沒收某層）→ 之後每個結果都帶 similarity_kind（failed／secret／unindexed）
+    與 similarity_unchecked＝原因一句（照寫不擋；MCP 寫卡回覆照種類轉成一行）。
     """
     if config is None:
         config = load_config()
+    similarity_kind, similarity_unchecked = "", ""   # 查重沒跑完的種類與原因：_kinded 讀它（下面 check_dedup 之後才會有值）
     mode = mode if mode in MODES else "create"
     existing = _read_existing(existing_path) if mode != "create" else ""
     cls = classify_kind(content, title, mode, existing, kind_hint, config, actions)
@@ -710,7 +802,21 @@ def evaluate(
             "depends_missing": bool(depends_missing),
             "how": HOW_BY_KIND[kind],
         })
+        if similarity_unchecked:
+            result["similarity_kind"] = similarity_kind
+            result["similarity_unchecked"] = similarity_unchecked
         return result
+
+    # 卡名過長：檔名（slug）超過位元組上限，Linux 上 .access.json 會 ENAMETOOLONG。不截斷、不豁免。
+    if mode == "create" and title:
+        stem_bytes = len(_slugify(title).encode("utf-8"))
+        if stem_bytes > _SLUG_MAX:
+            write_audit_log("skip", content, 0, reason="name_too_long", bytes=stem_bytes, limit=_SLUG_MAX)
+            return _kinded({
+                "action": "skip",
+                "quality_score": 0,
+                "reason": t("cli.memory_write_gate.name_too_long", bytes=stem_bytes, limit=_SLUG_MAX),
+            })
 
     # 現況帳：不進 atom，路由到文件（不看預算、不看 explicit_user）
     if kind == "ledger":
@@ -812,7 +918,10 @@ def evaluate(
 
     # Dedup check（先於 pitfall 捷徑：pitfall 只豁免品質評分，不豁免去重——
     # 相似的坑知識照樣要宣告；舊行為 >0.95 skip、相似建議 update）
-    dedup = check_dedup(content, config, layers, title)
+    dedup = check_dedup(content, config, layers, title, project_cwd=project_cwd, secret=secret)
+    similarity_kind, similarity_unchecked = similarity_note(dedup)
+    if dedup and dedup.get("verdict") in (DEDUP_UNCHECKED, DEDUP_INCOMPLETE):
+        dedup = None   # 往下照「沒命中」走，結果帶 similarity_kind／similarity_unchecked
     dedup_match = {k: v for k, v in (dedup or {}).items() if k != "candidates"}   # 舊鍵形狀不變
     if dedup and not config.get("dedupe_declaration", True):
         if dedup["verdict"] == "duplicate":
@@ -909,7 +1018,7 @@ def _existing_depends(existing: str) -> bool:
     return bool(m and m.group(1).strip())
 
 
-_GATE_OPT_KEYS = ("mode", "existing_path", "actions", "depends", "kind_hint", "skip_gate", "dedupe")
+_GATE_OPT_KEYS = ("mode", "existing_path", "actions", "depends", "kind_hint", "skip_gate", "dedupe", "project_cwd", "secret")
 
 
 def _gate_opts(item: Dict[str, Any]) -> Dict[str, Any]:

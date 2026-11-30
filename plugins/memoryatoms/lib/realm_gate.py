@@ -510,6 +510,112 @@ def check_global_write(
     return "\n".join(lines)
 
 
+def _looks_like_project_root(d: Path) -> bool:
+    """資料夾本身像一個專案根：底下有 .git／.svn／.hg、.claude、CLAUDE.md，或 .sln／package.json／pyproject.toml／*.csproj。"""
+    try:
+        if any((d / m).exists() for m in (".git", ".svn", ".hg", ".claude", "CLAUDE.md", "package.json", "pyproject.toml")):
+            return True
+        return any(d.glob("*.sln")) or any(d.glob("*.csproj"))
+    except OSError:
+        return False
+
+
+def project_name_terms(root: Path) -> set:
+    """Quote 去識別「替換用」的專案專名（比 project_terms 窄）。收：registry 的 known_project_names()、
+    CLAUDE.md／Workspace_Map 成員表的名字、repo-paths 代號（人明確宣告為專案的）；頂層資料夾名只在該資料夾
+    本身像專案根（_looks_like_project_root）時才收。純程式碼目錄（Server、scripts、docs…）不收，
+    免得把原話裡的一般目錄名換成「某專案」讓事實走樣。仍套 _accept_term 與 _GENERIC_NAMES 排除。root 須為專案根。"""
+    claude_names = _claude_top_names()
+    out: set = set()
+
+    def add(name: str) -> None:
+        name = name.strip().rstrip("/\\")
+        if _accept_term(name, claude_names) and name.lower() not in _GENERIC_NAMES:
+            out.add(name)
+
+    for name, _src, _ci in known_project_names():
+        out.add(name)
+    for rel in ("CLAUDE.md", "_AIDocs/Workspace_Map.md"):
+        for name in _member_names_from_tables(root / rel):
+            add(name)
+    rp = _repo_paths_atom(root)
+    if rp is not None:
+        try:
+            for code in _REPO_CODE_RE.findall(rp.read_text(encoding="utf-8-sig")):
+                out.add("{" + code + "}")
+        except OSError:
+            pass
+    try:
+        for d in root.iterdir():
+            if d.is_dir() and _looks_like_project_root(d):
+                add(d.name)
+    except OSError:
+        pass
+    return out
+
+
+# 絕對路徑比對字串的尾巴：從第一個全形標點（，。、；：「」（）等）起、或句尾英文標點，都不算路徑
+_PATH_TAIL_RE = re.compile(r"[\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65].*$|[.,;:!?]+$")
+
+
+def deidentify_quote(text: str, *, cwd: Optional[str], layer: str) -> Tuple[Optional[str], str]:
+    """去識別原話（Quote 自動／手動回填進根層 global 或組織層 org 卡片前用）。純函式：不印、不寫檔、不呼叫 degraded。
+
+    回 (去識別後文字, "ok")，或 (None, 原因)；原因固定集合：
+    - "bad_layer"：layer 不是 "global" 或 "org"
+    - "empty"：輸入空，或去完只剩替換記號／不到 2 個字
+    - "residual"：去完用 realm 閘同一套掃描器再掃一次仍命中（專案名／專案路徑／字面專案指涉）→ 寧可不填
+
+    名單：registry（known_project_names／known_project_roots）＋ cwd 有專案根時的 project_name_terms
+    （成員表、repo-paths 代號、像專案根的頂層資料夾；純程式碼目錄不收）與專案根底下的絕對路徑 ＋ PROJECT_LITERALS。
+    替換與去完再掃都用這份，比 realm 閘的全頂層資料夾名單窄，避免把 Server 這類目錄名換掉讓原話走樣。
+    泛詞排除沿用 _accept_term／_GENERIC_NAMES。
+    替換：專案根底下絕對路徑 → 「<專案路徑>」，專案名與專案專名 → 「某專案」（不分大小寫、含連字號名、
+    包在反引號或斜線裡也換），字面指涉 → 「某專案」。"""
+    if layer not in ("global", "org"):
+        return None, "bad_layer"
+    if not text or not text.strip():
+        return None, "empty"
+    root = project_root_of(cwd)
+    core = is_core_root(root)
+    terms: Dict[str, str] = {} if core else {t: "" for t in project_name_terms(root)}
+    roots = known_project_roots()
+    if not core:
+        roots = roots + [_norm_path(str(root))]
+    # 名字 → 是否不分大小寫：registry 推導照它自己的旗標（手列短名只換原寫法），專案專名一律不分大小寫
+    names: Dict[str, bool] = {n: ci for n, _s, ci in known_project_names()}
+    for t in terms:
+        names.setdefault(t, True)
+
+    def _path(m: "re.Match") -> str:
+        # 路徑後面緊接的全形標點與句尾英文標點不算路徑（「…/a.py，所以要改」只換路徑，後半句留著）
+        raw = m.group(0)
+        cut = _PATH_TAIL_RE.search(raw)
+        path, tail = (raw[:cut.start()], raw[cut.start():]) if cut else (raw, "")
+        cand = _norm_path(path)
+        head = "<專案路徑>" if any(cand == r or cand.startswith(r + "/") for r in roots) else path
+        return head + (_ABS_PATH_RE.sub(_path, tail) if tail else "")   # 尾巴裡還有路徑（「…，D:/…」）照樣處理
+
+    out = _ABS_PATH_RE.sub(_path, text)
+    for name in sorted(names, key=lambda n: -len(n)):
+        out = _name_pattern(name, names[name]).sub("某專案", out)
+    # 字面指涉：邊界與 _literal_in 同一套（英文前後不是英數底線；長的先換，"this repository" 不被 "this repo" 切開）
+    for lit in sorted(PROJECT_LITERALS, key=lambda x: -len(x)):
+        out = (re.sub(r"(?<![A-Za-z0-9_])" + re.escape(lit) + r"(?![A-Za-z0-9_])", "某專案", out, flags=re.IGNORECASE)
+               if lit.isascii() else out.replace(lit, "某專案"))
+
+    fields = {"knowledge": [out]}
+    hits = [] if core else scan_texts(root, fields, terms)
+    hits += scan_known_projects(fields)
+    hits += [lit for lit in PROJECT_LITERALS if _literal_in(lit, out)]
+    if hits:
+        return None, "residual"
+    rest = re.sub(r"某專案|<專案路徑>|\s", "", out)
+    if len(rest) < 2:
+        return None, "empty"
+    return out, "ok"
+
+
 # ─── 組織層（org）寫入閘與去專案細節─────────────────────────────────
 
 def scrub_project_details(text: str) -> str:

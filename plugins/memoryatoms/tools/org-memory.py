@@ -10,7 +10,8 @@
 全部冪等：已存在的檔不覆寫。
 --scan-tools：把 skills/_skill_index.json、mcp-servers.template.json 的每個工具登記成 org shared/工具/ 一張卡
   （--project <root> 時另掃 <root>/.claude/tools/*.py 落該專案 shared/工具/）。只建缺的卡，既有卡一律不動；
-  卡的進入點（Depends: path:）消失 → 把 Status 改 deprecated，不刪卡。
+  卡的進入點（Depends: path: 或 exists:）消失 → 把 Status 改 deprecated，不刪卡。
+  Depends 兩型分用：只記「做什麼、怎麼叫」的一行登記卡（skill-*）用 exists:（只查在不在）；寫了用法細節的工具卡用 path:（進入點改了要重驗）。
   卡名：skill → skill-<name>、MCP server → mcp-<name>（一眼看出種類、避開索引檔 MEMORY.md 撞名）、
   專案 tools/*.py → 檔名去副檔名（與 --init 種的 org-memory 一致）。
 --join：新機器一步接上——根目錄不存在就從 config org_memory.repo_url clone，再跑 --init。
@@ -58,12 +59,13 @@ SYNC_INDEX = CODE_DIR / "tools" / "sync-memory-index.py"
 TAXONOMY = {
     "domains": {
         "工具": {
-            "desc": "工具卡：Author=負責人、Source=進入點、Status=production|deprecated、Depends=path:進入點",
+            "desc": "工具卡：Author=負責人、Source=進入點、Status=production|deprecated、Depends=進入點（登記卡 exists:、用法卡 path:）",
         },
     },
 }
 SEED_NAME = "org-memory"
 ACCESS_IGNORE = "**/*.access.json"
+LOCK_IGNORE = "**/_atom_index.json.lock"   # 索引寫鎖旁檔（lib/atom_index_json.index_lock），各機自己的，不進版控
 SEED_REL = f"memory/shared/工具/{SEED_NAME}.md"
 SEED_TRIGGERS = ["org-memory", "組織層記憶", "org 初始化", "scope=org"]
 
@@ -108,10 +110,12 @@ def init_tree(root: Path, user: str) -> List[str]:
     # access sidecar 是各機自己的使用遙測（vcs-sync 也排除它）；進版控只會讓 repo 永遠髒、多機互撞
     ignore = root / ".gitignore"
     ignore_text = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
-    if ACCESS_IGNORE not in ignore_text.splitlines():
-        _write_lf(ignore, ignore_text + ("" if not ignore_text or ignore_text.endswith(chr(10)) else chr(10))
-                  + ACCESS_IGNORE + chr(10))
-        done.append(t("cli.org_memory.wrote_ignore", path=ignore, pattern=ACCESS_IGNORE))
+    for pattern in (ACCESS_IGNORE, LOCK_IGNORE):
+        if pattern in ignore_text.splitlines():
+            continue
+        ignore_text = ignore_text + ("" if not ignore_text or ignore_text.endswith(chr(10)) else chr(10)) + pattern + chr(10)
+        _write_lf(ignore, ignore_text)
+        done.append(t("cli.org_memory.wrote_ignore", path=ignore, pattern=pattern))
 
     tax = mem / "shared" / "_taxonomy.json"
     if not tax.exists():
@@ -127,13 +131,14 @@ def init_tree(root: Path, user: str) -> List[str]:
                 "[臨] 組織層記憶（org）＝這個 repo 的 .claude/memory；所有專案的 session 都看得到，"
                 "寫入用 atom_write scope=org（落 shared/<Lv1>/，免 project_cwd）",
                 "[臨] 工具卡四欄：Author=負責人、Source=進入點、Status=production|deprecated、"
-                "Depends=path:進入點（進入點消失健檢自動標 stale）",
+                "Depends=進入點（一行登記卡用 exists: 只查在不在；寫了用法細節的用 path:，進入點改了會標出來重驗；進入點消失都標 stale）",
             ],
             actions=[
                 "新機初始化：記憶系統的 tools/org-memory.py --init <組織記憶 repo 的本機 checkout 路徑>",
                 "查組織知識：記憶系統的 tools/memory-search.py \"關鍵字\"",
             ],
-            author=user, status="production", provenance=entry, depends=[f"path:{portable_depends_path(Path(entry))}"],
+            author=user, status="production", provenance=portable_depends_path(Path(entry)),   # Source 也用可攜寫法，別把作者機絕對路徑寫進組織層卡
+            depends=[f"path:{portable_depends_path(Path(entry))}"],
         )
         err = validate_atom_content(content)
         if err:
@@ -205,14 +210,16 @@ def _card_triggers(name: str, kind: str) -> List[str]:
     return [f"{kind}-{name}", f"{name} {kind}", f"工具卡 {name}"]
 
 
-def _card(name: str, kind: str, desc: str, *, entry: str, has_path: bool, run: str, dep: str = "") -> Dict[str, object]:
+def _card(name: str, kind: str, desc: str, *, entry: str, has_path: bool, run: str, dep: str = "",
+          dep_kind: str = "path") -> Dict[str, object]:
     """卡名＝kind 前綴＋名稱（kind 為「工具」的專案腳本不加前綴）。dep＝寫進 Depends 的可攜路徑（`~/.claude/<rel>`／專案相對），
-    沒給就用 entry；卡片跨機共享，作者機的絕對路徑別台機器驗不到。"""
+    沒給就用 entry；卡片跨機共享，作者機的絕對路徑別台機器驗不到。
+    dep_kind＝Depends 前綴：path（進入點改了就該重驗）或 exists（登記卡：只記「做什麼、怎麼叫」，只驗進入點還在）。"""
     card_name = name if kind == TOOL_DOMAIN else f"{kind}-{name}"
     triggers = _card_triggers(name, kind)
     assert len(triggers) >= TRIGGER_MIN
     return {
-        "name": card_name, "entry": entry, "dep": dep or entry, "has_path": has_path, "triggers": triggers,
+        "name": card_name, "entry": entry, "dep": dep or entry, "dep_kind": dep_kind, "has_path": has_path, "triggers": triggers,
         "desc": desc or "（來源未附說明）", "run": run, "kind": kind,
     }
 
@@ -237,7 +244,7 @@ def collect_skill_cards() -> List[Dict[str, object]]:
             continue
         entry = (SKILLS_DIR / (s.get("dir") or name) / "SKILL.md").resolve().as_posix()
         cards.append(_card(name, "skill", s.get("description", ""), entry=entry, has_path=True,
-                           run=f"Claude Code 內呼叫 /{name}", dep=portable_depends_path(Path(entry))))
+                           run=f"Claude Code 內呼叫 /{name}", dep=portable_depends_path(Path(entry)), dep_kind="exists"))
     return cards
 
 
@@ -299,8 +306,9 @@ def write_card(card: Dict[str, object], *, project_cwd: Path, owner: str, dry_ru
     content = build_atom_content(
         title=name, scope="shared", confidence="[臨]", triggers=triggers,
         knowledge=[f"[臨] {card['desc']}"], actions=[str(card["run"])],
-        author=owner, status="production", provenance=entry,
-        depends=[f"path:{card.get('dep') or entry}"] if card["has_path"] else None,
+        author=owner, status="production",
+        provenance=portable_depends_path(Path(entry)) if card["has_path"] else entry,   # 進入點是路徑就用可攜寫法，套件名照寫
+        depends=[f"{card.get('dep_kind') or 'path'}:{card.get('dep') or entry}"] if card["has_path"] else None,
     )
     # 工具說明整句進知識行：帶敘事日期就不建卡（寫入閘 KNOWLEDGE_LINE_NO_NARRATIVE_DATE，與 write_atom 同一份判式）
     err = validate_atom_content(content) or narrative_date_error(card_body_lines(content))
@@ -321,7 +329,7 @@ def write_card(card: Dict[str, object], *, project_cwd: Path, owner: str, dry_ru
 
 
 def deprecate_missing(mem_dir: Path, *, dry_run: bool) -> List[str]:
-    """shared/工具/ 下 path 型 Depends 任一「本機該在卻不在」的卡 → Status: deprecated（不刪卡；已 deprecated 不重寫）。
+    """shared/工具/ 下 path／exists 型 Depends 任一「本機該在卻不在」的卡 → Status: deprecated（不刪卡；已 deprecated 不重寫）。
     別台機器的絕對路徑（classify_depends_path 判 foreign）本機驗不到，不退役：組織層的卡是作者機寫的，在別台機器掃不能把它們全退役。"""
     msgs: List[str] = []
     base = depends_base_for(mem_dir)
@@ -337,7 +345,7 @@ def deprecate_missing(mem_dir: Path, *, dry_run: bool) -> List[str]:
         if not dm:
             continue
         missing = [d["value"] for d in parse_depends(dm.group(1))
-                   if d["type"] == "path" and d["value"] and classify_depends_path(d["value"], base=base)[0] == "missing"]
+                   if d["type"] in ("path", "exists") and d["value"] and classify_depends_path(d["value"], base=base)[0] == "missing"]
         if not missing:
             continue
         sm = _STATUS_RE.search(text)

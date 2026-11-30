@@ -9,7 +9,9 @@ handlers/ups_search.py — UserPromptSubmit search pipeline 段
   MEMORY.md 目錄（去 personal/roles 行），不撈 atom
 - trigger keyword match（命中後照觸發詞處理表判全文／標題／不送，規則 TRIGGER_HANDLING_BY_KIND）
 - BM25 over global layer（trigger 命中 ≤2 才跑；向量這次沒結果時連專案層）
-- vector fallback（_semantic_search，layers 白名單＝候選池同一套可見性）+ section hints
+- vector fallback（_semantic_search，layers 白名單＝候選池同一套可見性；本機向量關著時問記憶伺服器，
+  命中用本機可見池 {(組, 卡名)} 對）+ section hints
+- 只靠向量才找到的卡名（caches["vector_only"]：觸發詞沒中、向量缺席時 BM25 也補不到）給注入段記帳
 - supersedes filtering
 - ACT-R activation sort
 
@@ -387,12 +389,12 @@ def collect_matched_atoms(
     bm25_global_min_terms = int(vs_cfg.get("bm25_global_min_terms", 2))
     project_atoms = [e for e in all_atoms if e[1] != MEMORY_DIR.parent]
 
-    def bm25_over_layers(with_project: bool, with_global: bool = True) -> List[str]:
-        """全域層（with_project 時連專案層；with_global=False 只取專案層）跑 BM25，命中併進候選，回 RRF 用的排序。
+    global_atoms = [e for e in all_atoms if e[1] == MEMORY_DIR.parent]
+
+    def bm25_picks(with_project: bool, with_global: bool = True) -> List[AtomEntry]:
+        """全域層（with_project 時連專案層；with_global=False 只取專案層）BM25 入選的卡，不併進候選。
         專案層走 project_layer_hits 的入選規則（共有實詞數，不看分數門檻）；入選的先佔位（使用者為這個專案寫的），
         剩下名額給全域層，總數仍是 top_k。"""
-        global_atoms = [e for e in all_atoms if e[1] == MEMORY_DIR.parent]
-        layer_atoms = global_atoms + (project_atoms if with_project else [])
         picked: List[AtomEntry] = []
         if with_project and project_atoms:
             picked = project_layer_hits(prompt, project_atoms, content_cache, bm25_top_k)
@@ -401,6 +403,12 @@ def collect_matched_atoms(
                 prompt, [e[0] for e in global_atoms],
                 min_score=bm25_min_score, top_k=bm25_top_k - len(picked), min_terms=bm25_global_min_terms,
             )
+        return picked
+
+    def bm25_over_layers(with_project: bool, with_global: bool = True) -> List[str]:
+        """bm25_picks 入選的卡併進候選，回 RRF 用的排序。"""
+        layer_atoms = global_atoms + (project_atoms if with_project else [])
+        picked = bm25_picks(with_project, with_global)
         for entry in picked:
             _merge_hit(
                 entry[0], layer_atoms, "bm25",
@@ -433,10 +441,16 @@ def collect_matched_atoms(
         len(matched_with_dir) == 0 or vs_cfg.get("global_layer") != "bm25"
     )
     if full_fallback or (project_atoms and trigger_hit_count < 3):
+        # 本機可見池（組, 卡名）：本機向量關著、改問記憶伺服器時，伺服器的命中拿來對這張表，本機沒有的略過
+        group_of_base = {MEMORY_DIR.parent: "global"}
+        if org_base_str:
+            group_of_base[Path(org_base_str)] = "org"
+        vector_pool = {(group_of_base.get(base_dir, "project"), entry[0]) for entry, base_dir in all_atoms}
         sem_atoms = _semantic_search(
             prompt, config, intent=intent,
             user=_v4_user, roles=_v4_roles,
             session_id=session_id, layers=_vis_layers,
+            cwd=_sess_cwd or None, pool=vector_pool,
         )
     else:
         sem_atoms = []
@@ -468,6 +482,21 @@ def collect_matched_atoms(
             sem_name, all_atoms, "vector",
             matched_with_dir, atom_source, kw_matched_names, already_injected,
         )
+
+    # 只靠向量才找到的卡（Logs/injection-turns.jsonl 的 vector_only，注入段只數真的送出的）：來源記 vector（觸發詞沒中），
+    # 而且沒有向量時 BM25 也補不到它——出廠 global_layer=vector 時向量有結果 BM25 就不跑，所以這裡另算一次「向量缺席時 BM25 會補哪幾張」
+    # （只算不併；只在真的有向量來源的卡時才算）。向量缺席時 BM25 也要過上面那道閘（觸發詞命中 ≤ bm25_gate_max_trigger_hits）才跑：
+    # 觸發詞命中太多時它不跑，向量來源的卡就都算只靠向量。拿來判語意搜尋值不值它的耗時。
+    # 只給記憶伺服器的記帳：沒設伺服器不算（不多跑這次 BM25，caches 與 injection-turns 的形狀跟沒有本機制時一樣）
+    vector_named = {n for n, src in atom_source.items() if src == "vector"}
+    from wg_atoms_vector import server_configured   # wg_atoms 已載過它（re-export），這裡只取名字
+    if vector_named and server_configured(_sess_cwd or None):
+        bm25_without_vector = set(bm25_route)
+        if trigger_hit_count <= bm25_gate:
+            bm25_without_vector |= {e[0] for e in bm25_picks(with_project=True)}
+        vector_only = sorted(vector_named - bm25_without_vector)
+        if vector_only:   # 沒有就不放這個鍵：caches 的形狀跟沒有本機制時一樣
+            caches["vector_only"] = vector_only
 
     corroborated = set(bm25_route) | vector_raw_names
     title_only_names = {n: info for n, info in title_pending.items() if n not in corroborated}

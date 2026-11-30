@@ -33,6 +33,10 @@ def _scope_layout_advisory(project_mem_dir, state=None) -> list:
     try:
         if not project_mem_dir or not Path(project_mem_dir).is_dir():
             return []
+        from memory_layout import LAYER_ROOT, memory_root_of
+        hit = memory_root_of(project_mem_dir)
+        if hit and hit[1] == LAYER_ROOT:   # 在資料根開的 session，「專案記憶」就是根層：根層照範疇資料夾分，不做 scope 分層
+            return []
         from atom_locations import scope_layout_classified
         if scope_layout_classified(Path(project_mem_dir)):
             return []
@@ -200,6 +204,108 @@ def _project_root_notice(res, cwd: str, state=None) -> List[str]:
                                 i18n.t("hook.session_start_project.root_ask", cands=cands, cwd=cwd, best=best,
                                        cmd=paste_command(CODE_DIR / "tools" / "project-tree.py"))))
     return [ln for ln in lines if ln]
+
+
+def _scope_words(decl) -> str:
+    """宣告檔白話描述：根層／組織 X 的組織層記憶庫／組織 X 的專案 N／私人。"""
+    scope = getattr(decl, "scope", "")
+    org = getattr(decl, "org", None) or ""
+    name = getattr(decl, "name", None) or ""
+    if scope == "root":
+        return i18n.t("hook.session_start_project.scope_words_root")
+    if scope == "org":
+        return i18n.t("hook.session_start_project.scope_words_org", org=name or org)
+    if scope == "project":
+        return i18n.t("hook.session_start_project.scope_words_project", org=org, name=name)
+    return i18n.t("hook.session_start_project.scope_words_personal")
+
+
+def _scope_org_label() -> str:
+    """這台接的組織名：組織層 repo 根的宣告檔（scope=org 的 name）；沒宣告或壞檔退回 org-memory.local.json roots[0].id，
+    再退回根資料夾名；沒接組織回空字串。"""
+    from wg_core import org_memory_root
+    org_root = org_memory_root()
+    if org_root is None:
+        return ""
+    try:
+        import memory_scope   # lib/
+        decl = memory_scope.load_decl(Path(org_root))
+        if decl is not None and decl.scope == "org" and decl.name:
+            return str(decl.name)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"[Guardian:MemoryScope] org declaration unreadable, fallback to roots id: {type(e).__name__}: {e}\n")
+    roots = load_org_local().get("roots")
+    first = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], dict) else {}
+    return str(first.get("id") or Path(org_root).name)
+
+
+def _scope_known_projects(cwd: str) -> str:
+    """已納管專案（組織層 config/memory-server.json repos[]）列表字串；版控遠端對得上的標預選。拿不到回空字串。"""
+    try:
+        from lib import server_proxy as sp   # 同一行程只載 lib.server_proxy 那一份
+        from lib.memory_server_logic import remote_hash   # 遠端網址正規化後的雜湊（分同名不同 repo）
+        cfg = sp.read_server_config(CLAUDE_DIR) or {}
+        here = remote_hash(sp.remote_url(Path(cwd)))
+        names = []
+        for item in cfg.get("repos") or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            hit = bool(here) and bool(item.get("url")) and remote_hash(str(item["url"])) == here
+            names.append(i18n.t("hook.session_start_project.scope_known_hit", name=item["name"]) if hit else str(item["name"]))
+        return "".join(f"{n}／" for n in names)   # 後面接「新專案」，所以每項尾巴帶分隔
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"[Guardian:MemoryScope] known projects skipped: {type(e).__name__}: {e}\n")
+        return ""
+
+
+def _scope_options(cwd: str, cmd: str, target: str = "") -> str:
+    """問卷選項（組織專案／組織層本身／私人）；沒接組織就只剩私人。target＝指令 --dir 要寫的工作區（省略用 cwd）。"""
+    target = target or cwd
+    opts = []
+    org = ""
+    try:
+        org = _scope_org_label()
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"[Guardian:MemoryScope] org label skipped: {type(e).__name__}: {e}\n")
+    if org:
+        known = _scope_known_projects(cwd)
+        opts.append(i18n.t("hook.session_start_project.scope_opt_project", org=org, known=known, cmd=cmd, cwd=target))
+        opts.append(i18n.t("hook.session_start_project.scope_opt_org", org=org, cmd=cmd, cwd=target))
+    opts.append(i18n.t("hook.session_start_project.scope_opt_personal", cmd=cmd, cwd=target))
+    return " ".join(opts)
+
+
+def memory_scope_lines(cwd: str, data_root=None) -> List[str]:
+    """記憶範圍問卷指示（[Guardian:MemoryScope]）：SessionStart 與第一輪 UPS 退路共用的那一支。
+    範圍宣告只給記憶伺服器用：沒設伺服器（lib/server_config，資料根＝data_root）一律不出（不問、不警告，連宣告都不讀）。
+    resolve 判成 ask_parent／ask_new 才出問卷指示、broken 出一行警告；declared／inherited 不出。fail-open：任何錯 → [] 並 stderr 一行。"""
+    try:
+        if not cwd:
+            return []
+        from lib.server_config import server_configured
+        if not server_configured(data_root or CLAUDE_DIR):
+            return []
+        import memory_scope   # lib/
+        res = memory_scope.resolve(Path(cwd), data_root or CLAUDE_DIR)
+        cmd = paste_command(CODE_DIR / "tools" / "memory-scope.py")
+        if res.status == "broken":
+            return [i18n.t("hook.session_start_project.scope_broken", error=res.error or "?")]
+        from wg_core import org_memory_root
+        if org_memory_root() is None:   # 沒接組織：問卷只剩「私人」一個選項，問了等於白問；沒宣告本來就＝私人
+            return []
+        if res.status == "ask_new":
+            # 只有舊 project-tree.json 的工作區：decl 不是 None（legacy），指令寫在舊檔所在的工作區並併入舊檔
+            legacy_ws = str(res.workspace_root) if res.decl is not None and res.workspace_root else ""
+            line = i18n.t("hook.session_start_project.scope_ask_new", cwd=cwd, opts=_scope_options(cwd, cmd, legacy_ws))
+            return [line + i18n.t("hook.session_start_project.scope_legacy_note") if legacy_ws else line]
+        if res.status == "ask_parent":
+            parent = res.decl.path.parent.parent if res.decl is not None else ""   # 宣告檔在 <工作區>/.claude/ 底下
+            return [i18n.t("hook.session_start_project.scope_ask_parent", cwd=cwd, parent=parent, what=_scope_words(res.decl),
+                           cmd=cmd, opts=_scope_options(cwd, cmd))]
+        return []
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"[Guardian:MemoryScope] skipped (fail-open): {type(e).__name__}: {e}\n")
+        return []
 
 
 def _first_session_hint_lines(root_res, cwd: str, state=None) -> list:

@@ -16,6 +16,7 @@
   F. trigger 從沒命中、卻被其他來源注入 ≥N 次的卡（卡名｜注入次｜主要來源｜helpful）
 E/F 只讀 injection-turns.jsonl 每回合的 cards 欄（舊紀錄沒有這欄，樣本自第一筆有 cards 的日期起算）。
 接入點：/memory health 與 tools/health-weekly.py 週健檢。
+session_numbers(session_id)：一場的注入全文／一行顆數、token 稅卡數、失念卡數，給記憶伺服器 health/report（lib/server_proxy）。
 
 用法：python tools/memory-effect-report.py [--json] [--days 30] [--top 10] [--min-inject 5]
 注意：timestamps 上限 50 筆/atom，超高頻 atom 的窗內曝光為下限估計。
@@ -206,6 +207,38 @@ def _aggregate_recall_misses(recs: list[dict]) -> list[dict]:
     return rows
 
 
+def exposure_tax(rows: list[dict]) -> list[dict]:
+    """B 段 token 稅：窗內曝光 ≥ EXPOSURE_TAX_MIN、α/β 零證據、rescue 零命中，曝光多的在前。"""
+    return sorted(
+        (r for r in rows
+         if r["exposures_window"] >= EXPOSURE_TAX_MIN
+         and r["evidence_n"] == 0 and r["rescue_hits"] == 0),
+        key=lambda r: r["exposures_window"], reverse=True,
+    )
+
+
+def inject_counts(turn_recs: list[dict]) -> tuple[int, int]:
+    """(全文顆數, 一行顆數)：全文＝ok；一行＝fallback＋skip（週趨勢的熱 atom 全文率分母扣掉全文那部分）。"""
+    full = sum(int(t.get("ok", 0)) for t in turn_recs)
+    oneline = sum(int(t.get("fallback", 0)) + int(t.get("skip", 0)) for t in turn_recs)
+    return full, oneline
+
+
+def session_numbers(session_id: str, days: int = 30) -> dict:
+    """一場 session 的效果數字（記憶伺服器 health/report 用，lib/server_proxy.health_numbers 呼叫）：
+    inject_full／inject_oneline＝這場每回合注入的全文／一行顆數加總（inject_counts）；
+    token_tax_cards＝這場注入過、且在窗內 token 稅清單（exposure_tax）上的卡數；
+    recall_misses＝這場的失念卡數（_aggregate_recall_misses 的列數）。"""
+    since = time.time() - days * 86400
+    turns = [tr for tr in _load_injection_turns(since) if tr.get("session_id") == session_id]
+    full, oneline = inject_counts(turns)
+    injected = {str(c.get("name")) for tr in turns for c in (tr.get("cards") or []) if isinstance(c, dict)}
+    tax_names = {r["name"] for r in collect(days)["exposure_tax"]} if injected else set()
+    misses = _aggregate_recall_misses([r for r in _load_recall_misses(since) if r.get("session_id") == session_id])
+    return {"inject_full": full, "inject_oneline": oneline,
+            "token_tax_cards": len(injected & tax_names), "recall_misses": len(misses)}
+
+
 def collect(days: int = 30, top_n: int = TOP_N_DEFAULT,
             min_inject: int = MIN_INJECT_DEFAULT) -> dict:
     now = time.time()
@@ -251,12 +284,7 @@ def collect(days: int = 30, top_n: int = TOP_N_DEFAULT,
     )[:top_n]
 
     # B. 高曝光零使用（token 稅）：窗內曝光高、α/β 零證據、rescue 零命中
-    tax = sorted(
-        (r for r in rows
-         if r["exposures_window"] >= EXPOSURE_TAX_MIN
-         and r["evidence_n"] == 0 and r["rescue_hits"] == 0),
-        key=lambda r: r["exposures_window"], reverse=True,
-    )
+    tax = exposure_tax(rows)
 
     # C. 零曝光死重候選：窗內完全未注入
     dead = sorted(
@@ -274,8 +302,8 @@ def collect(days: int = 30, top_n: int = TOP_N_DEFAULT,
         hi = min(lo + 7 * 86400, now + 1)
         wk = [t for t in turn_recs if lo <= t["_ts"] < hi]
         n_turns = len(wk)
-        full = sum(int(t.get("ok", 0)) for t in wk)
-        hot = full + sum(int(t.get("fallback", 0)) + int(t.get("skip", 0)) for t in wk)
+        full, oneline = inject_counts(wk)
+        hot = full + oneline
         redundant = sum(int(t.get("redundant", 0)) for t in wk)  # 同題去冗降節錄顆數（不計入全文率分母）
         trend.append({
             "week_of": datetime.fromtimestamp(lo).strftime("%m-%d"),

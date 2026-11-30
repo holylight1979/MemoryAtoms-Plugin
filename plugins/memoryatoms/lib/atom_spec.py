@@ -14,7 +14,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     from .project_root import claude_data_dir
@@ -44,6 +44,12 @@ except ImportError:
 MEMORY_INDEX = "MEMORY.md"              # 記憶庫總索引，每個 session 載入
 ATOM_INDEX = "_ATOM_INDEX.md"           # atom 觸發詞表（給人看）
 ATOM_INDEX_JSON = "_atom_index.json"    # atom 機器索引，hook 依它注入
+
+# 檔名位元組上限：Linux 檔名上限 255 位元組（Windows 算 255 字元）；中文一字 3 位元組。
+# 卡名 slug（不含副檔名）給 200，留 `.access.json`（12）、`.md`、日後後綴的餘裕。
+# 寫入閘（tools/memory-write-gate.py）以此拒寫；MCP 端不另算 slug，走同一個閘，數字只此一處。
+FILENAME_MAX_BYTES = 255
+SLUG_STEM_MAX_BYTES = 200
 LAYER_INDEX = "_INDEX.md"               # 範疇各層的 atom 列表
 LOCAL_CATALOG = "_local_catalog.md"     # 本地範疇（realm=local）的根索引
 INDEX_FILES = (MEMORY_INDEX, ATOM_INDEX, ATOM_INDEX_JSON)      # 合併驅動 atomindex 管的三檔
@@ -70,7 +76,7 @@ LOCAL_DIR_NAME = "_local"                     # 本地範疇（realm=local）的
                                               # 從 memory/ 往下掃一律跳過，由本地根自己掃（lib/atom_locations.atom_search_roots）
 
 # 衍生物：可從 atom 檔重建、不進版控（lib/vcs_ignore 自動設 ignore）
-DERIVED_FILES = (ATOM_INDEX_JSON, ATOM_INDEX)
+DERIVED_FILES = (ATOM_INDEX_JSON, ATOM_INDEX, ATOM_INDEX_JSON + ".lock")   # .lock＝索引跨行程鎖旁檔（lib/atom_index_json.index_lock）
 DERIVED_DIRS = (STAGING_DIR_NAME, EPISODIC_DIR_NAME, VECTOR_DB_DIR_NAME)
 
 # 專案記憶按 scope 分層時的三個子樹；任一存在就是分層佈局
@@ -100,6 +106,7 @@ OPTIONAL_METADATA = frozenset({
     "Decided-by",  # conflict-review 核可 shared atom 時寫入（核可者）
     "Aka",  # 這顆 atom 用過的舊檔名（逗號分隔）；索引把它登錄成指向同一顆的鍵，
             # 改名後舊 Related 仍解析得到，不必去改所有連進來的檔（那些是別人的檔）
+    "Verified-at",  # 最近一次確認卡片仍對的日期（atom_edit_meta verified=true、append／replace 自動蓋；健檢「依賴比卡新」拿它比）
     "Depends", "Evidence",  # 壞滅緣（validity conditions）/ 證據等級（了義裁決）
     "Status",  # 選填現況一行（如「案結 2026-07-29」）；cold/skip 一行注入時附帶。
     "Quote",  # 觸發這張卡片的使用者原話引述（單行 ≤200 字）；PostToolUse 自動填、回填腳本補
@@ -116,10 +123,22 @@ VALID_SCOPES = frozenset({"global", "shared", "role", "personal"})
 
 # ─── Depends（壞滅緣 validity conditions）/ Evidence（證據等級） ────────────────
 # 兩欄皆 optional：既有 atom 缺欄位一律靜默通過（向後相容鐵則）。
-# Depends 條目兩型：
-#   - path 型 `path:<相對或~路徑>` — 機器可驗（存在性）；相對路徑以 ~/.claude 為根
+# Depends 條目三型：
+#   - path 型 `path:<相對或~路徑>` — 機器可驗：存在性＋相依檔改動日晚於卡驗證日（疑似過期）；相對路徑以 ~/.claude 為根
+#   - exists 型 `exists:<相對或~路徑>` — 只查檔還在不在、不比改動時間（登記卡用：卡只記「做什麼、怎麼叫」，相依檔內容改了多半不影響）；路徑寫法同 path 型
 #   - 自由文字型（如 `decision:xxx`、版本描述）— 不可驗，僅展示
 DEPENDS_PATH_PREFIX = "path:"
+DEPENDS_EXISTS_PREFIX = "exists:"
+
+
+def parse_depends_entry(entry: Optional[str]) -> Tuple[Optional[str], str]:
+    """單條 Depends 條目 → (kind, 路徑)：`path:x` → ("path", "x")；`exists:x` → ("exists", "x")；其他（自由文字、空）→ (None, 原文 strip)。
+    讀 Depends 的程式用它分型，不各自比前綴。"""
+    s = str(entry or "").strip()
+    for kind, prefix in (("path", DEPENDS_PATH_PREFIX), ("exists", DEPENDS_EXISTS_PREFIX)):
+        if s.startswith(prefix):
+            return kind, s[len(prefix):].strip()
+    return None, s
 
 # Evidence：實證（實際跑過/測過）> 引述（文件/網路來源）> 推測（模型推斷）> 未標
 VALID_EVIDENCE = frozenset({"實證", "引述", "推測"})
@@ -307,8 +326,9 @@ def has_conflict_markers(text: str) -> bool:
 def parse_depends(raw: Optional[str]) -> List[Dict[str, str]]:
     """解析 `- Depends:` 值（逗號分隔）為 typed 條目清單。
 
-    回傳 [{"type": "path"|"free", "value": str}, ...]：
+    回傳 [{"type": "path"|"exists"|"free", "value": str}, ...]：
       - path 型：`path:<路徑>` → value 為去前綴後的路徑字串（可為空 → 格式警告）
+      - exists 型：`exists:<路徑>` → 同上，但只驗存在、不比改動時間
       - free 型：其他任何條目（decision:xxx、版本描述等）原文保留
     空/None 輸入回傳空清單（欄位 optional，缺欄靜默）。
     """
@@ -317,9 +337,9 @@ def parse_depends(raw: Optional[str]) -> List[Dict[str, str]]:
         item = item.strip()
         if not item:
             continue
-        if item.startswith(DEPENDS_PATH_PREFIX):
-            entries.append({"type": "path",
-                            "value": item[len(DEPENDS_PATH_PREFIX):].strip()})
+        kind, value = parse_depends_entry(item)
+        if kind:
+            entries.append({"type": kind, "value": value})
         else:
             entries.append({"type": "free", "value": item})
     return entries
@@ -339,7 +359,7 @@ def _plugin_code_path(value: str) -> Optional[Path]:
 
 def resolve_depends_path(value: str, claude_dir: Optional[Path] = None,
                          base: Optional[Path] = None) -> Path:
-    """path 型 Depends 條目 → 絕對路徑。
+    """path／exists 型 Depends 條目（前綴已去）→ 絕對路徑。
 
     - 插件版的 `~/.claude/<hooks|lib|tools|skills>/…` → 插件程式碼根下同一路徑
     - `~` 開頭 → expanduser
@@ -468,10 +488,10 @@ def atoms_depending_on(path, mem_dirs) -> List[Dict[str, Any]]:
             if not name or not isinstance(deps, list) or name in seen:
                 continue
             for raw in deps:
-                if not isinstance(raw, str) or not raw.strip().startswith(DEPENDS_PATH_PREFIX):
+                if not isinstance(raw, str):
                     continue
-                value = raw.strip()[len(DEPENDS_PATH_PREFIX):].strip()
-                if not value:
+                kind, value = parse_depends_entry(raw)
+                if not kind or not value:
                     continue
                 dep = _norm_fs_path(resolve_depends_path(value, base=base))
                 if target == dep or target.startswith(dep + "/"):
@@ -487,7 +507,7 @@ def depends_warnings(raw: Optional[str]) -> List[str]:
     """Depends 值的格式警告（warning 級，不 fail；缺欄/空值不警告）。"""
     warns: List[str] = []
     for e in parse_depends(raw):
-        if e["type"] == "path" and not e["value"]:
+        if e["type"] in ("path", "exists") and not e["value"]:
             warns.append(i18n.t("hook.atom_spec.depends_no_path"))
     return warns
 

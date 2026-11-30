@@ -5,7 +5,7 @@
   來源有三種（判法全部重用 tools/atom-health-check.py 與 lib/atom_feedback.py 的現成函式，這裡不另寫一份）：
     1. 相依檔已不存在（check_stale_deps）
     2. 相依檔在卡片最後驗證日之後改過（check_depends_mtime）
-    3. 被 AI 投過「誤導」票（<記憶層>/_votes/*.jsonl 的 misleading）
+    3. 被 AI 投過「誤導」票（<記憶層>/_votes/*.jsonl 的 misleading；投在卡片最近驗證之前的票不算：驗證欄帶時間照時間比、只有日期則同一天算已處理；卡沒有驗證日或票時間缺／壞則照算）
   不碰任何卡片；注入端不加標記；個人隱私卡（personal/<人>/secret/）與別人的 personal 卡一律不列。
   清單為空就刪掉檔，不留空檔。檔名跟著語言（zh-TW「疑似過期.md」、en「stale-suspects.md」），換語言時舊語言的檔一併清掉。
 
@@ -23,6 +23,7 @@ import argparse
 import importlib.util
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent.parent
@@ -66,8 +67,28 @@ def _skip_card(rel_parts: tuple[str, ...], me: str) -> bool:
     return len(rel_parts) > 1 and rel_parts[1].lower() != me.lower()
 
 
-def _misleading_votes(memory_dir: Path) -> dict[str, int]:
-    """<記憶層>/_votes/*.jsonl 裡 misleading 票數，鍵是卡片相對記憶層的 posix 路徑（同一張票只算一次）。"""
+def _vote_moment(v: dict) -> datetime | None:
+    """票的 at（UTC ISO）→ 本地時間（不帶時區；和卡片 Verified-at 蓋章的本機時間、mtime 同一個口徑）；缺或壞回 None。"""
+    try:
+        return datetime.fromisoformat(str(v["at"]).strip().replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _vote_already_handled(v: dict, verified_of) -> bool:
+    """票投在卡片最近驗證之前 → 卡已處理過，這張票不算；任一邊沒有時間就照算。
+    驗證欄帶時間（YYYY-MM-DD HH:MM:SS）照時間比；只有日期照日期比，同一天算已處理（卡通常是被投票當天改好）。"""
+    voted, ver = _vote_moment(v), verified_of(v["path_rel"])
+    if voted is None or ver is None:
+        return False
+    verified, has_time = ver
+    return voted <= verified if has_time else voted.date() <= verified.date()
+
+
+def _misleading_votes(memory_dir: Path, verified_of=None) -> dict[str, int]:
+    """<記憶層>/_votes/*.jsonl 裡 misleading 票數，鍵是卡片相對記憶層的 posix 路徑（同一張票只算一次）。
+    verified_of(path_rel)＝該卡最近驗證（時間, 欄位有沒有帶時間），沒有回 None：投在它之前的票不算（卡已處理過，
+    比法見 _vote_already_handled）；卡沒驗證日、票時間缺或壞都照算（寧可多列）。"""
     counts: dict[str, int] = {}
     seen: set[str] = set()
     votes = memory_dir / "_votes"
@@ -85,6 +106,8 @@ def _misleading_votes(memory_dir: Path) -> dict[str, int]:
             except ValueError:
                 continue
             if v.get("verdict") != "misleading" or not v.get("path_rel"):
+                continue
+            if verified_of is not None and _vote_already_handled(v, verified_of):
                 continue
             vid = str(v.get("id") or f"{f.name}:{line}")
             if vid in seen:
@@ -121,7 +144,23 @@ def collect(hc, memory_dir: Path, me: str) -> dict[str, list[str]]:
         add(row["file"], t("cli.stale_suspects.reason_newer", dep=row["dep"],
                            verified=row["verified_at"], changed=row["dep_changed"]))
     allowed = {rel_of(p) for p in atoms.values()}
-    for rel, n in _misleading_votes(memory_dir).items():
+    path_of = {rel_of(p): p for p in atoms.values()}
+    verified_cache: dict[str, tuple[datetime, bool] | None] = {}
+
+    def verified_of(rel: str) -> tuple[datetime, bool] | None:
+        """卡片最近驗證（時間, 欄位有沒有帶時間），重用 health check 的解析；只有卡片欄位給得出日期才算（退 mtime 的不算）。
+        health check 回的來源名在欄位帶時間時是「欄名@time」（例 Verified-at@time），比欄名前先拆掉後綴。"""
+        if rel not in verified_cache:
+            verified_cache[rel] = None
+            if rel in path_of:
+                path = Path(path_of[rel])
+                at, src = hc._atom_verified_date(hc.parse_frontmatter(path), path)
+                field, _, suffix = src.partition("@")
+                if field in hc._VERIFIED_FIELDS:
+                    verified_cache[rel] = (at, suffix == "time")
+        return verified_cache[rel]
+
+    for rel, n in _misleading_votes(memory_dir, verified_of).items():
         if rel in allowed:
             reasons.setdefault(rel, []).append(t("cli.stale_suspects.reason_misleading", n=n))
     return reasons

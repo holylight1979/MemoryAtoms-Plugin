@@ -1,17 +1,20 @@
 """starter.py — Vector Service 啟動器 + 自癒（SessionStart 與 UPS re-kick 共用入口）。
 
-職責（對症三類就緒空窗）：
+職責（對症三類就緒空窗，外加舊碼）：
 1. 服務活著只是 flag 遺失 → 首次 health 成功即回寫 flag（毫秒級恢復）。
 2. 服務 hang 死佔 port（health timeout + port 被占）→ kill service.pid 舊程序後重啟。
 3. 冷啟動慢（Ollama 不在 → bge-m3 fallback 載入可遠超 15s）→ 等待窗 120s，
    並以 spawn lock 防多 session 同時各起一隻重複載入 embedder。
+4. 服務活著但跑舊碼（/health 的 code_stale 是 true，或沒有這欄＝加這欄之前起的服務）→ 請它結束（POST /shutdown）、
+   等埠放掉，再照 3 起新的；結果多一欄 old_code_stopped。
 
 可觀測性：service.py 的 stdout/stderr 落 `Logs/vector-service.log`（>5MB 輪替 .old），
 starter 自身動作也以時間戳行寫入同檔；結果一行 JSON 寫 vector-observation-probe.log
 （欄位相容舊 session_start 內嵌版，新增 phase / action / wait_s）。
 
 用法：python starter.py [--phase sessionstart|ups_rekick|manual] [--session-id X]
-（呼叫端 fire-and-forget spawn；本身無 daemon、跑完即退。環境有 WG_NO_VECTOR_AUTOSTART 時 sessionstart／ups_rekick 直接結束。）
+（呼叫端 fire-and-forget spawn；本身無 daemon、跑完即退。環境有 WG_NO_VECTOR_AUTOSTART，或這台本機向量關著
+（vector_search.client_vector；接了記憶伺服器的預設）時，sessionstart／ups_rekick 直接結束；manual 照常起。）
       python starter.py --print-port（印這個資料根的向量服務埠就結束：手動下 curl 用，不必記數字）
 """
 
@@ -52,6 +55,7 @@ READY_WAIT_S = 120.0     # 冷啟動需容納 fallback embedder（bge-m3）的�
 SPAWN_LOCK_TTL_S = 150.0  # lock 新鮮期：期間內其他 starter 只等不重複 spawn
 LOG_MAX_BYTES = 5 * 1024 * 1024
 RELOAD_TIMEOUT_S = 15.0   # 請服務重建 embedder：問 Ollama 健康最多 5 秒，留餘裕
+STOP_WAIT_S = 10.0        # 請舊碼服務結束後，最多等它放掉埠幾秒（它回完話 0.5 秒後就退出）
 # 下面各函式的路徑參數預設 None＝呼叫當下取上面的模組常數（不在定義時綁死資料根，換常數換得到）
 
 
@@ -214,17 +218,24 @@ def ensure_service(
     log_path, lock_path = log_path or SERVICE_LOG, lock_path or SPAWN_LOCK
     t0 = time.time()
     h = _health(port)
+    old_code_stopped = False
+    can_spawn = not (plugin_edition() and not lancedb_available())   # 起不了新的就不砍舊的，免得留下沒有服務的狀態
+    if h == "ok" and can_spawn and _runs_old_code(port):
+        old_code_stopped = _replace_old_service(port, log_path)
+        h = _health(port)
     if h == "ok":
         _write_flag(flag_path)
         if _embedder_missing(port):
             _reload_embedder(port, log_path)
         _kick_incremental_index(port)
-        return {"ready": True, "action": "already_up", "wait_s": 0.0, "killed_pid": None}
+        return {"ready": True, "action": "already_up", "wait_s": 0.0, "killed_pid": None,
+                "old_code_stopped": old_code_stopped}
 
-    if plugin_edition() and not lancedb_available():
+    if not can_spawn:
         # 插件版還沒跑 setup-vector：起了也是缺 lancedb 當掉，開場紅字已邀請（session_start_vector）
         _slog("vector packages not set up (plugin edition) -> not spawning", log_path)
-        return {"ready": False, "action": "not_installed", "wait_s": 0.0, "killed_pid": None}
+        return {"ready": False, "action": "not_installed", "wait_s": 0.0, "killed_pid": None,
+                "old_code_stopped": old_code_stopped}
 
     killed_pid = None
     if h == "timeout" and not _port_free(port):
@@ -262,7 +273,62 @@ def ensure_service(
         except Exception:
             pass
     _slog(f"result ready={ready} action={action} wait_s={wait_s}", log_path)
-    return {"ready": ready, "action": action, "wait_s": wait_s, "killed_pid": killed_pid}
+    return {"ready": ready, "action": action, "wait_s": wait_s, "killed_pid": killed_pid,
+            "old_code_stopped": old_code_stopped}
+
+
+def _runs_old_code(port: int) -> bool:
+    """服務活著、但跑的是舊程式：/health 的 code_stale 是 true，或根本沒有這欄（加這欄之前起的服務，一定是舊碼）。問不到當作不是。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            return bool(json.loads(r.read().decode("utf-8")).get("code_stale", True))
+    except Exception:
+        return False
+
+
+def _health_json(port: int) -> Dict[str, Any]:
+    """/health 的 JSON 內容；問不到回空 dict。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            info = json.loads(r.read().decode("utf-8"))
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
+
+
+def _replace_old_service(port: int, log_path: Optional[Path] = None) -> bool:
+    """舊碼服務：正在索引就交給它自己跑完退出；埠上是別的資料根的服務就不碰；否則請它結束。回是否已停掉。"""
+    info = _health_json(port)
+    if info.get("indexing"):
+        _slog("舊版服務正在索引，交給它自己跑完退出", log_path)
+        return False
+    their_root = info.get("data_root")
+    if their_root and os.path.normcase(str(Path(str(their_root)).resolve())) != os.path.normcase(str(CLAUDE_DIR.resolve())):
+        _slog(f"埠上是別的資料根的服務（{their_root}），不砍", log_path)
+        return False
+    _slog("service runs old code (program changed on disk since it started) -> stopping it to start the new code",
+          log_path)
+    return _stop_service(port, log_path)
+
+
+def _stop_service(port: int, log_path: Optional[Path] = None, wait_s: float = STOP_WAIT_S,
+                  poll_interval_s: float = 0.2) -> bool:
+    """請服務結束（POST /shutdown：回完話 0.5 秒後退出），等到 /health 不再回 ok；等到了回 True。
+    請求失敗或等不到只落 log 回 False（呼叫端照 /health 現況走：還活著就當已就緒，下次再試）。"""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/shutdown", data=b"{}",
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=5).close()
+    except Exception as e:
+        _slog(f"old code -> shutdown request failed: {e}", log_path)
+        return False
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if _health(port) != "ok":
+            return True
+        time.sleep(poll_interval_s)
+    _slog(f"old code -> still answering {wait_s:.0f}s after shutdown; leaving it", log_path)
+    return False
 
 
 def _embedder_missing(port: int) -> bool:
@@ -355,6 +421,17 @@ def _sessionstart_probe(port: int) -> Dict[str, Any]:
     return {"result_count": vec_count, "kw_count": kw_count, "probe_q": probe_q}
 
 
+def _client_vector_on() -> bool:
+    """這台本機向量開不開（vector_search.client_vector，判法在 lib/server_proxy.ServerProxy.local_vector_on；
+    "auto"＝設了記憶伺服器就關）。判不出（載不到、炸掉）照今天開著、落一行 log。"""
+    try:
+        from lib.server_proxy import ServerProxy, _vector_config
+        return ServerProxy.from_config(CLAUDE_DIR).local_vector_on(_vector_config())
+    except Exception as e:  # noqa: BLE001
+        _slog(f"client_vector switch unreadable ({type(e).__name__}: {e}); starting as before")
+        return True
+
+
 def main(argv: Optional[list] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser()
@@ -372,6 +449,10 @@ def main(argv: Optional[list] = None) -> int:
     # 測試行程（repo 根的 conftest.py 設 WG_NO_VECTOR_AUTOSTART）：開場與每句自癒叫起來的這一趟直接結束，
     # 不起服務、不寫資料根（暫存資料根刪掉後不留服務行程與 log）；手動起（manual：安裝器、/vector start）照常
     if args.phase != "manual" and os.environ.get("WG_NO_VECTOR_AUTOSTART"):
+        return 0
+    if args.phase != "manual" and not _client_vector_on():
+        _slog(f"local vector is off on this machine (vector_search.client_vector) -> {args.phase} does not start the service; "
+              "manual start (/vector start) still works")
         return 0
 
     try:
@@ -393,6 +474,8 @@ def main(argv: Optional[list] = None) -> int:
     }
     if res.get("killed_pid"):
         rec["killed_pid"] = res["killed_pid"]
+    if res.get("old_code_stopped"):
+        rec["old_code_stopped"] = True
     if args.phase == "sessionstart" and res["ready"]:
         rec.update(_sessionstart_probe(port))
         rec["fallback_used"] = rec["result_count"] < 0

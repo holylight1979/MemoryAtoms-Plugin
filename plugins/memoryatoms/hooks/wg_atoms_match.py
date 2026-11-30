@@ -24,7 +24,8 @@ _DECAY_D_MIN = 0.3
 _DECAY_D_MAX = 0.5
 
 
-def _decay_exponent(access: Dict[str, Any], config: Optional[Dict[str, Any]]) -> float:
+def _decay_exponent(access: Dict[str, Any], config: Optional[Dict[str, Any]],
+                    atom_md: Optional[Path] = None) -> float:
     """ACT-R decay 指數 d 的個別化：d = clamp(0.5 − γ·wilson_lb, 0.3, 0.5)。
 
     被效用閉環證明有用的 atom（Wilson 下界高）衰減更慢（記憶更穩固）。
@@ -40,13 +41,56 @@ def _decay_exponent(access: Dict[str, Any], config: Optional[Dict[str, Any]]) ->
     if gamma <= 0:
         return _DECAY_D_MAX
     try:
-        from lib.atom_access import usefulness_stats, WILSON_Z_DEFAULT
-        st = usefulness_stats(access, z=float(u.get("wilson_z", WILSON_Z_DEFAULT)))
-        if st.get("n", 0) <= 0:
+        from lib.atom_access import WILSON_Z_DEFAULT
+        lb, n = _usefulness_lb_n(access, atom_md, float(u.get("wilson_z", WILSON_Z_DEFAULT)))
+        if n <= 0:
             return _DECAY_D_MAX
-        return min(_DECAY_D_MAX, max(_DECAY_D_MIN, _DECAY_D_MAX - gamma * st["lower_bound"]))
+        return min(_DECAY_D_MAX, max(_DECAY_D_MIN, _DECAY_D_MAX - gamma * lb))
     except Exception:
         return _DECAY_D_MAX
+
+
+_proxy_warned = False   # 問 ServerProxy 失敗的那行，一個行程只印一次（每句注入每張候選卡都會走到）
+_no_server_memo: Dict[str, bool] = {}   # 資料根 → 一定沒設記憶伺服器（一個行程判一次，同 lib/server_proxy.get_proxy 的快取）
+
+
+def _no_server() -> bool:
+    """這個行程的資料根一定沒設記憶伺服器（lib/server_config：只讀設定檔）＝ServerProxy 必是 LocalServer，不必載 lib/server_proxy。
+    判法本身出錯當「可能有」（交給 ServerProxy）。"""
+    try:
+        from lib.project_root import claude_data_dir
+        from lib.server_config import server_configured
+        key = str(claude_data_dir())
+        if key not in _no_server_memo:
+            _no_server_memo[key] = not server_configured(Path(key))
+        return _no_server_memo[key]
+    except Exception:  # noqa: BLE001  判不出就照舊問 ServerProxy（它壞了下面會說一聲）
+        return False
+
+
+def _usefulness_lb_n(access: Dict[str, Any], atom_md: Optional[Path], z: float) -> Tuple[float, float]:
+    """排序用的 (Wilson 下界, n)：設了伺服器問 ServerProxy；沒設伺服器（_no_server）＝今天讀 access.json 的算法，
+    不載 lib/server_proxy。ServerProxy 載不到或問失敗 → 退回直接讀 access.json，stderr 一行（一個行程一次）。"""
+    global _proxy_warned
+    if _no_server():   # 同 LocalServer.wilson（lib/server_proxy._access_wilson）
+        if access is None:
+            return 0.0, 0.0
+        from lib.atom_access import usefulness_stats
+        st = usefulness_stats(access, z=z)
+        return st["lower_bound"], st["n"]
+    try:
+        from lib.server_proxy import get_proxy
+        proxy = get_proxy()
+        got = proxy.wilson(proxy.atom_key(atom_md) if atom_md else None, access=access, z=z)
+    except Exception as e:  # noqa: BLE001  排序不能因為伺服器客端壞掉就停：退回本機算法，說一聲
+        if not _proxy_warned:
+            _proxy_warned = True
+            import sys
+            print(f"[memory-server] ranking falls back to local access.json: {type(e).__name__}: {e}", file=sys.stderr)
+        from lib.atom_access import usefulness_stats
+        st = usefulness_stats(access, z=z)
+        return float(st.get("lower_bound", 0.0)), float(st.get("n", 0))
+    return got if got is not None else (0.0, 0.0)
 
 
 def compute_activation(
@@ -64,7 +108,7 @@ def compute_activation(
     timestamps = data.get("timestamps") or []
     if not timestamps:
         return 0.0
-    d = _decay_exponent(data, config)
+    d = _decay_exponent(data, config, atom_dir / f"{atom_name}.md")
     now = time.time()
     total = 0.0
     for ts in timestamps:
@@ -107,15 +151,15 @@ def compute_injection_rank(
     except Exception:
         pass
     try:
-        from lib.atom_access import usefulness_stats, WILSON_Z_DEFAULT
+        from lib.atom_access import WILSON_Z_DEFAULT
         acc = load_access_cached(atom_dir / f"{atom_name}.md", access_cache)
         read_hits = int(acc.get("read_hits") or 0)
         if read_hits <= 0:
             return activation
-        st = usefulness_stats(acc, z=float(u.get("wilson_z", WILSON_Z_DEFAULT)))
-        if st.get("n", 0) < int(u.get("min_n", 3)):
+        lb, n = _usefulness_lb_n(acc, atom_dir / f"{atom_name}.md", float(u.get("wilson_z", WILSON_Z_DEFAULT)))
+        if n < int(u.get("min_n", 3)):
             return activation  # 樣本不足不罰（保守，防壓新 atom）
-        penalty = weight * math.log10(read_hits + 1) * (1.0 - st.get("lower_bound", 0.0))
+        penalty = weight * math.log10(read_hits + 1) * (1.0 - lb)
         return activation - penalty
     except Exception:
         return activation

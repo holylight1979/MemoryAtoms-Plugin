@@ -8,7 +8,8 @@
 subs（相對本層的路徑前綴，"*" 表全部）、standalone（true＝獨立、停止向上、不提問）。
 路徑規則：沿字面路徑往上走，比對時才 resolve；回傳路徑保持字面形式。
 排除：家目錄、資料根（claude_data_dir()，一般安裝就是 ~/.claude）本身、磁碟根永不當專案根，走到就停。
-本模組只讀不寫；宣告檔的增刪改在 tools/project-tree.py。
+新格式範圍宣告檔 `.claude/MemoryAtomsScope.json` 也認、同層優先：subs 物件的鍵當清單、沒有 root／standalone。
+本模組只讀不寫；舊宣告檔的增刪改在 tools/project-tree.py，新檔在 tools/memory-scope.py。
 """
 from __future__ import annotations
 
@@ -113,6 +114,7 @@ HOME = Path.home()
 CLAUDE_DIR = claude_data_dir()
 MEMORY_INDEX = "MEMORY.md"
 DECL_NAME = "project-tree.json"
+SCOPE_DECL_NAME = "MemoryAtomsScope.json"   # 範圍宣告檔（lib/memory_scope.py）；讀取端優先於 DECL_NAME
 MAX_ROOT_HOPS = 3
 LEGACY_MAX_LEVELS = 4
 DECLARED_KINDS = ("self", "own-root", "ancestor-root", "ancestor-subs")
@@ -235,7 +237,54 @@ def _has_memory(layer: Path) -> bool:
 
 
 def declaration_path(layer: Path) -> Path:
+    """舊宣告檔路徑；tools/project-tree.py 的寫入也走這支，所以不換成新檔。讀取端用 load_declaration（兩種都認）。"""
     return layer / ".claude" / DECL_NAME
+
+
+def scope_declaration_path(layer: Path) -> Path:
+    return layer / ".claude" / SCOPE_DECL_NAME
+
+
+def _memory_scope_module():
+    """同資料夾的 lib/memory_scope.py；有新格式宣告檔才載（它帶 dataclasses，不放進每個 hook 都付的頂層匯入）。"""
+    try:
+        from . import memory_scope as module
+        return module
+    except ImportError:
+        pass
+    try:
+        import memory_scope as module
+        return module
+    except ImportError:
+        import importlib.util
+        import sys
+        name = "_project_root_memory_scope"
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("memory_scope.py"))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        return sys.modules[name]
+
+
+def _load_scope_declaration(p: Path) -> Declaration:
+    """新格式宣告檔讀成 Declaration：subs 物件的鍵當清單；新檔沒有 root／standalone 欄。驗法在 memory_scope.validate。"""
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        return Declaration(path=p, valid=False, error=_i18n().t("hook.project_root.decl_json_failed", error=e))
+    if not isinstance(raw, dict):
+        return Declaration(path=p, valid=False, error=_i18n().t("hook.project_root.decl_not_object"))
+    scope = _memory_scope_module()
+    try:
+        data = scope.validate(raw)
+    except scope.ScopeError as e:
+        return Declaration(path=p, valid=False, error=str(e))
+    d = Declaration(path=p, valid=True, raw=raw, subs=list(data.get("subs", {})))
+    legacy = declaration_path(p.parent.parent)
+    if legacy.is_file():
+        d.warnings.append(_i18n().t("hook.project_root.decl_both", dir=p.parent, new=SCOPE_DECL_NAME, legacy=DECL_NAME))
+    return d
 
 
 def _rel_ok(value: str) -> bool:
@@ -247,7 +296,10 @@ def _rel_ok(value: str) -> bool:
 
 
 def load_declaration(layer: Path) -> Optional[Declaration]:
-    """讀本層宣告。無檔 → None；有檔但壞 → valid=False（呼叫端印 ⚠️、當無檔處理）。"""
+    """讀本層宣告（MemoryAtomsScope.json 優先，沒有才讀 project-tree.json）。無檔 → None；有檔但壞 → valid=False（呼叫端印 ⚠️、當無檔處理）。"""
+    new = scope_declaration_path(layer)
+    if new.is_file():
+        return _load_scope_declaration(new)
     p = declaration_path(layer)
     if not p.is_file():
         return None

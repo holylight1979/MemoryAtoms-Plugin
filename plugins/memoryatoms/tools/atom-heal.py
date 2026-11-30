@@ -99,8 +99,10 @@ def _extract_json(s):
     return s[i:j + 1] if (i != -1 and j > i) else s
 
 
-def _ollama_propose(name, content, bad_ref, candidates):
-    """呼本地 Ollama 判斷死連結怎麼修；只回 repoint/remove/needs_human。失敗一律 needs_human。"""
+def _ollama_propose(name, content, bad_ref, candidates, generate=None):
+    """呼本地 Ollama 判斷死連結怎麼修；只回 repoint/remove/needs_human。失敗一律 needs_human。
+    generate：換掉呼叫模型的那一步（形狀同 OllamaClient.generate(prompt, timeout=, format=) → 回覆文字）；
+    不給＝本地 get_client()。記憶伺服器端傳它自己的大模型路由進來。"""
     near = difflib.get_close_matches(bad_ref, candidates, n=12, cutoff=0.3) or candidates[:30]
     usr = (
         f"原子「{name}」的 Related 欄含一個指向不存在原子的死連結：「{bad_ref}」。\n"
@@ -112,8 +114,10 @@ def _ollama_propose(name, content, bad_ref, candidates):
         '只回 JSON：{"action":"repoint|remove|needs_human","target":"<候選名或 null>","reason":"<簡短理由>"}'
     )
     try:
-        from ollama_client import get_client
-        raw = get_client().generate(usr, timeout=60, format="json")
+        if generate is None:
+            from ollama_client import get_client
+            generate = get_client().generate
+        raw = generate(usr, timeout=60, format="json")
         obj = json.loads(_extract_json(raw))
         act = obj.get("action")
         tgt = obj.get("target")
@@ -135,8 +139,9 @@ def _propose(name, content, bad_ref, candidates, backend):
     return {"action": "needs_human", "target": None, "reason": t("cli.atom_heal.backend_disabled", backend=backend)}
 
 
-def heal_L2(name, report, atoms, aliases, apply, backend, upper=None):
-    """atoms＝正在修的那一層的卡；upper＝全域的卡，修專案層時才給，只當死連結改接的對象。"""
+def heal_L2(name, report, atoms, aliases, apply, backend, upper=None, generate=None):
+    """atoms＝正在修的那一層的卡；upper＝全域的卡，修專案層時才給，只當死連結改接的對象。
+    generate：給了就用它呼叫模型（見 _ollama_propose），不經 backend 選擇；不給＝照 backend。"""
     broken = report.get("broken_refs") or []
     path = atoms.get(name)
     targets = {**(upper or {}), **atoms}
@@ -153,7 +158,8 @@ def heal_L2(name, report, atoms, aliases, apply, backend, upper=None):
 
     for b in broken:
         bad = b["missing_ref"]
-        prop = _propose(name, content, bad, candidates, backend)
+        prop = (_propose(name, content, bad, candidates, backend) if generate is None
+                else _ollama_propose(name, content, bad, candidates, generate=generate))
         proposals.append({"missing_ref": bad, **prop})
         if prop["action"] == "repoint" and prop.get("target") in candidates:   # 不在候選裡（含被排除的）一律交人工
             new_related = [prop["target"] if x == bad else x for x in new_related]
@@ -258,6 +264,23 @@ def write_heal_review(name, result, memory_root=None):
     return str(path)
 
 
+def load_layer(memory_root=None):
+    """讀要修的那一層：回 (atoms, aliases, upper, memory_root)。唯讀，main 與記憶伺服器端共用。
+    memory_root 不給＝全域的卡（upper=None、memory_root=None）；給專案層目錄＝切掃描根到那層，全域的卡當 upper
+    （改接候選；往全域卡的引用照樣算有效）。給的目錄就是全域本身時照全域處理。目錄要先確認存在。"""
+    resolved, upper = None, None
+    if memory_root:
+        root = Path(memory_root)
+        if ahc.use_memory_root(root):                  # 專案層：往全域卡的引用照樣算有效，不會被當死連結拿去修
+            resolved = str(root.resolve())
+            upper = ahc.find_atoms(ahc.GLOBAL_MEMORY_ROOT)   # 全域的卡也是改接候選；重掃只掃這一層
+    atoms = ahc.find_atoms(ahc.MEMORY_ROOT)
+    aliases = ahc.parse_memory_index(ahc.MEMORY_ROOT)
+    for old, cur in ahc.parse_aka_aliases(atoms, ahc.MEMORY_ROOT).items():   # 與健檢同一套：卡片 Aka 行與索引 aka 欄
+        aliases.setdefault(old, cur)
+    return atoms, aliases, upper, resolved
+
+
 def main():
     ap = argparse.ArgumentParser(description=t("cli.atom_heal.description"))
     ap.add_argument("--atom", required=True, help=t("cli.atom_heal.atom"))
@@ -269,19 +292,10 @@ def main():
     ap.add_argument("--memory-root", default=None, help=t("cli.atom_heal.memory_root"))
     a = ap.parse_args()
 
-    memory_root, upper = None, None                    # 預設修全域的卡
-    if a.memory_root:
-        root = Path(a.memory_root)
-        if not root.is_dir():
-            print(t("cli.atom_heal.memory_root_missing", path=a.memory_root), file=sys.stderr)
-            sys.exit(1)
-        if ahc.use_memory_root(root):                  # 專案層：往全域卡的引用照樣算有效，不會被當死連結拿去修
-            memory_root = str(root.resolve())
-            upper = ahc.find_atoms(ahc.GLOBAL_MEMORY_ROOT)   # 全域的卡也是改接候選；重掃只掃這一層
-    atoms = ahc.find_atoms(ahc.MEMORY_ROOT)
-    aliases = ahc.parse_memory_index(ahc.MEMORY_ROOT)
-    for old, cur in ahc.parse_aka_aliases(atoms, ahc.MEMORY_ROOT).items():   # 與健檢同一套：卡片 Aka 行與索引 aka 欄
-        aliases.setdefault(old, cur)
+    if a.memory_root and not Path(a.memory_root).is_dir():
+        print(t("cli.atom_heal.memory_root_missing", path=a.memory_root), file=sys.stderr)
+        sys.exit(1)
+    atoms, aliases, upper, memory_root = load_layer(a.memory_root)   # 預設修全域的卡
     report = scan(a.atom, atoms, aliases)
 
     if not report.get("exists"):

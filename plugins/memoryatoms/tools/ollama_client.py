@@ -3,6 +3,7 @@ ollama_client.py — Multi-Backend Ollama Client
 
 統一所有 Ollama 呼叫，支援多 backend 優先順序 + 自動切換。
 三階段退避：正常 → 短DIE (60s) → 長DIE (等到下一個 6h 時間段)。
+後端設 breaker=short 只有短DIE 那級、不升長DIE（記憶伺服器用；memory_server_backend() 產這種後端設定）。
 
 純 stdlib，不引入新依賴。
 
@@ -15,6 +16,7 @@ ollama_client.py — Multi-Backend Ollama Client
 
 import json
 import logging
+import os
 import ssl
 import sys
 import time
@@ -60,12 +62,25 @@ HEALTH_TTL = 60  # seconds
 
 # Short DIE: fallback 後 60s 重試
 SHORT_DIE_COOLDOWN = 60  # seconds
+SHORT_BREAKER_COOLDOWN = 15  # seconds：breaker=short 的停打窗（連續 2 次失敗才開）
+SHORT_BREAKER_THRESHOLD = 2  # breaker=short 連續失敗幾次才熔斷
 
 # Long DIE: 10 分鐘內 2 次短DIE → 等到下一個時間段
 LONG_DIE_WINDOW = 600  # 10 minutes
 
 # 時間段邊界（每天 4 個）
 TIME_BOUNDARIES = [0, 6, 12, 18]
+
+# 後端的熔斷級數（OllamaBackend.breaker）
+BREAKER_FULL = "full"    # 兩級：短 DIE 60 秒，10 分鐘內兩次升長 DIE 停到下個 6 小時整點（今天的行為，預設）
+BREAKER_SHORT = "short"  # 只有短那級（連續 2 次失敗停 15 秒）、不升長 DIE：記憶伺服器用，伺服器重啟常見，六小時太久
+BREAKERS = (BREAKER_FULL, BREAKER_SHORT)
+
+# 記憶伺服器那台釘住常駐的 Ollama 在 ollama_backends 裡的名字（effective_backends 依組織層設定合入）
+MEMORY_SERVER_BACKEND = "memory-server"
+# 本機數字檔：嵌入延遲樣本、呼叫次數、退 BM25 次數、熔斷次數，給 lib/server_proxy 組 health/report。
+# 寫者兩個：hooks/wg_atoms_vector.py 記 samples（每筆 {at, ms}）／calls／fallbacks，本檔記 breaker_trips（MIRROR：兩邊都只改自己的欄、保留別的欄）
+EMBED_STATS_PATH = CLAUDE_DIR / "workflow" / "memory-server" / "embed-stats.json"
 
 # 呼叫追蹤：旗標檔存在才寫 log。每次請求都看一次檔案，常駐程序（向量服務）不用重啟就生效
 TRACE_FLAG = CLAUDE_DIR / "workflow" / ".ollama_trace"
@@ -103,6 +118,8 @@ class OllamaBackend:
     enabled: bool = True  # 靜態旗標：false 時完全跳過此 backend
     think: bool = False  # 此 backend 的 LLM 是否支援/啟用 thinking mode
     llm_num_predict: int = 2048  # 此 backend 的 LLM num_predict 預設值
+    breaker: str = BREAKER_FULL  # 熔斷級數：full 兩級（預設）／short 只有短那級（連 2 次失敗停 15 秒）
+    keep_alive: Optional[int] = None  # 每次請求帶給 Ollama 的 keep_alive（-1＝載了不卸）；None＝不帶，照那台 daemon 的預設
 
 
 @dataclass
@@ -309,6 +326,11 @@ class OllamaClient:
                         actual_payload = dict(payload)
                         needs_copy = True
                     actual_payload["model"] = backend_model
+            if backend.keep_alive is not None:   # 釘住模型：daemon 預設 5 分鐘沒用就卸載，冷啟要好幾秒、超過嵌入逾時就退 BM25
+                if not needs_copy:
+                    actual_payload = dict(payload)
+                    needs_copy = True
+                actual_payload["keep_alive"] = backend.keep_alive
             # auto_think: adjust think + num_predict per backend
             if auto_think:
                 if not needs_copy:
@@ -401,7 +423,8 @@ class OllamaClient:
 
             # Short DIE: skip if within cooldown
             if state.status == "short_die":
-                if (now - state.last_failure_at) < SHORT_DIE_COOLDOWN:
+                cooldown = SHORT_BREAKER_COOLDOWN if backend.breaker == BREAKER_SHORT else SHORT_DIE_COOLDOWN
+                if (now - state.last_failure_at) < cooldown:
                     continue
                 # Cooldown passed — try again
 
@@ -409,16 +432,17 @@ class OllamaClient:
             cached = self._health_cache.get(backend.name)
             if cached:
                 healthy, ts = cached
-                if (now - ts) < HEALTH_TTL:
+                if (now - ts) < self._health_ttl(backend, healthy):
                     if healthy:
                         return backend
                     continue  # known unhealthy within TTL
 
             # Actual health check
             healthy = self._check_health(backend)
-            self._health_cache[backend.name] = (healthy, now)
             if healthy:
+                self._health_cache[backend.name] = (True, now)
                 return backend
+            self._mark_unhealthy(backend, now)
 
         return None
 
@@ -432,6 +456,19 @@ class OllamaClient:
         # Also refresh health cache
         self._health_cache[backend.name] = (True, time.time())
 
+    @staticmethod
+    def _health_ttl(backend: OllamaBackend, healthy: bool) -> float:
+        """健康快取多久內算數：short 後端記成不通的那筆只算 15 秒，其餘 HEALTH_TTL。"""
+        return SHORT_BREAKER_COOLDOWN if (backend.breaker == BREAKER_SHORT and not healthy) else HEALTH_TTL
+
+    def _mark_unhealthy(self, backend: OllamaBackend, now: float):
+        """健康快取記成不通：停打窗內不再打它。short 後端每開一次這種停打窗記一次熔斷（已在窗內不重記）。"""
+        cached = self._health_cache.get(backend.name)
+        already_open = cached is not None and not cached[0] and (now - cached[1]) < self._health_ttl(backend, False)
+        self._health_cache[backend.name] = (False, now)
+        if backend.breaker == BREAKER_SHORT and not already_open:
+            _count_breaker_trip(backend.name)
+
     def _record_failure(self, backend: OllamaBackend):
         """Record a failure and possibly escalate state."""
         now = time.time()
@@ -439,8 +476,19 @@ class OllamaClient:
         state.consecutive_failures += 1
         state.last_failure_at = now
 
+        if backend.breaker == BREAKER_SHORT:
+            # 只有短那級：連續 SHORT_BREAKER_THRESHOLD 次才進短 DIE（第 1 次只記次數、不跳過它），
+            # 冷卻 SHORT_BREAKER_COOLDOWN 秒後再失敗就再停一窗；不累計短 DIE 次數、不升長 DIE、不寫長 DIE 標記
+            if state.consecutive_failures >= SHORT_BREAKER_THRESHOLD:
+                if state.status == "normal":
+                    state.status = "short_die"
+                    logger.info("[%s] → short_die (breaker=short)", backend.name)
+                self._health_cache[backend.name] = (False, now)
+                _count_breaker_trip(backend.name)
+            return
+
         # Invalidate health cache
-        self._health_cache[backend.name] = (False, now)
+        self._mark_unhealthy(backend, now)
 
         if state.consecutive_failures >= 2 and state.status == "normal":
             # → short_die
@@ -742,6 +790,57 @@ def enable_backend(backend_name: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 記憶伺服器後端（breaker=short）與本機數字檔
+# ---------------------------------------------------------------------------
+
+def _count_breaker_trip(backend_name: str) -> None:
+    """本機數字檔 breaker_trips 加一：只累計、不阻塞；寫不進去吞掉並 stderr 一行（別的欄原樣保留）。"""
+    path = EMBED_STATS_PATH
+    try:
+        try:
+            stats = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            stats = {}
+        except ValueError as e:   # 壞檔：只是累計數字，從空的重來，不讓它每句都寫不進去
+            print(f"[ollama_client] embed-stats 壞檔、從空的重來（{path}）：{e}", file=sys.stderr)
+            stats = {}
+        if not isinstance(stats, dict):
+            stats = {}
+        stats.setdefault("samples", [])
+        stats.setdefault("calls", 0)
+        stats.setdefault("fallbacks", 0)
+        stats["breaker_trips"] = int(stats.get("breaker_trips", 0)) + 1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8", newline="\n")
+        tmp.replace(path)
+    except (OSError, ValueError, TypeError) as e:
+        print(f"[ollama_client] embed-stats 記不了熔斷次數（{path}）：{type(e).__name__}: {e}", file=sys.stderr)
+
+
+def memory_server_backend(host: str, port: Optional[int], embed_port: Optional[int], embedding_model: str) -> dict:
+    """記憶伺服器那台釘住常駐的 Ollama，寫成 ollama_backends 的一筆設定；名字用 MEMORY_SERVER_BACKEND。
+
+    網址照 lib.server_proxy.server_ollama_url：embed_port 沒寫（或等於 port）走伺服器轉發 http://host:port/ollama，
+    _do_request／_check_health 接上 /api/embed、/api/tags 就是伺服器放行的那兩條；寫了 embed_port 照舊直連。
+
+    只給嵌入（不帶 llm_model：生成類工作不打這台，那台只載嵌入模型）；breaker short：只有 60 秒那級。
+    priority 0：排在所有既有後端前面（出廠設定已有 priority 1 的後端，同值時順序看 dict 插入先後，不可靠）。
+    keep_alive -1：每次請求都釘住模型。那台 Ollama 專給嵌入，不釘的話 daemon 預設 5 分鐘沒人用就卸載，
+    下一句話冷啟好幾秒、超過嵌入逾時就退 BM25 還熔斷 60 秒（實機量過：冷啟 8 秒、熱 0.4 秒）。
+    """
+    from lib.server_proxy import server_ollama_url
+    return {
+        "base_url": server_ollama_url(host, port, embed_port),
+        "embedding_model": embedding_model,
+        "priority": 0,
+        "enabled": True,
+        "breaker": BREAKER_SHORT,
+        "keep_alive": -1,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Time boundary helper
 # ---------------------------------------------------------------------------
 
@@ -764,6 +863,57 @@ def _next_time_boundary() -> float:
 _client_instance: Optional[OllamaClient] = None
 
 
+def _legacy_backend_cfg(vs: dict) -> dict:
+    """舊格式（沒列 ollama_backends）那一個本機後端的設定。"""
+    return {
+        "base_url": vs.get("ollama_base_url", "http://127.0.0.1:11434"),
+        "llm_model": vs.get("ollama_llm_model", "qwen3:1.7b"),
+        "embedding_model": vs.get("embedding_model", "qwen3-embedding"),
+        "priority": 1,
+    }
+
+
+def _org_server_config() -> Optional[dict]:
+    """這台的組織層記憶伺服器設定（lib.server_proxy.read_server_config）；沒設定回 None，讀不了 stderr 一行回 None。"""
+    try:
+        from lib.server_proxy import read_server_config
+        return read_server_config(CLAUDE_DIR)
+    except Exception as e:  # noqa: BLE001 — 讀不了就照沒有伺服器建後端，不擋嵌入
+        print(f"[ollama_client] memory-server config unreadable, backends unchanged: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return None
+
+
+def server_serves_embedding(org_config: Optional[dict]) -> bool:
+    """組織層設定有 host（還有 port 或 embed_port 可連）＝伺服器提供嵌入：沒寫 embed_port 就走伺服器的 /ollama 轉發。"""
+    org = org_config or {}
+    return bool(org.get("host") and (org.get("embed_port") or org.get("port")))
+
+
+def effective_backends(config: dict, org_config: Optional[dict]) -> dict:
+    """這台實際用的 ollama_backends：vector_search.ollama_backends（或頂層的 ollama_backends）原樣；
+    伺服器提供嵌入（server_serves_embedding）時合入記憶伺服器那筆（MEMORY_SERVER_BACKEND：priority 0、breaker short、只做嵌入）。
+    舊格式（沒列後端）又有伺服器時，舊格式那個本機後端寫成 local 一筆，跟伺服器那筆並列。"""
+    vs = config.get("vector_search", config) if isinstance(config, dict) else {}
+    backends = dict(vs.get("ollama_backends") or {})
+    if not server_serves_embedding(org_config):
+        return backends
+    if not backends:
+        backends["local"] = _legacy_backend_cfg(vs)
+    backends[MEMORY_SERVER_BACKEND] = memory_server_backend(
+        str(org_config["host"]), org_config.get("port"), org_config.get("embed_port"),
+        vs.get("embedding_model") or _legacy_backend_cfg({})["embedding_model"])
+    return backends
+
+
+def _with_server_backend(config: dict, org_config: Optional[dict]) -> dict:
+    """伺服器提供嵌入：回一份 ollama_backends 換成 effective_backends 的設定；沒有就回原物件（與今天逐位元相同）。"""
+    if not server_serves_embedding(org_config):
+        return config
+    vs = config.get("vector_search", config) if isinstance(config, dict) else {}
+    return {"vector_search": {**vs, "ollama_backends": effective_backends(config, org_config)}}
+
+
 def _build_backends_from_config(config: dict) -> List[OllamaBackend]:
     """Build backend list from config. Supports new and legacy formats."""
     vs = config.get("vector_search", config)
@@ -774,6 +924,10 @@ def _build_backends_from_config(config: dict) -> List[OllamaBackend]:
         backends = []
         for name, cfg in backends_cfg.items():
             enabled = cfg.get("enabled", True)
+            breaker = cfg.get("breaker", BREAKER_FULL)
+            if breaker not in BREAKERS:
+                logger.warning("[%s] breaker=%r 不認得（只有 %s），照 %s 走", name, breaker, "／".join(BREAKERS), BREAKER_FULL)
+                breaker = BREAKER_FULL
             backends.append(OllamaBackend(
                 name=name,
                 base_url=cfg.get("base_url", "http://127.0.0.1:11434"),
@@ -784,18 +938,13 @@ def _build_backends_from_config(config: dict) -> List[OllamaBackend]:
                 enabled=enabled,
                 think=cfg.get("think", False),
                 llm_num_predict=cfg.get("llm_num_predict", 2048),
+                breaker=breaker,
+                keep_alive=cfg.get("keep_alive"),
             ))
         return backends
 
     # Legacy format — single local backend
-    return [OllamaBackend(
-        name="local",
-        base_url=vs.get("ollama_base_url", "http://127.0.0.1:11434"),
-        auth=None,
-        llm_model=vs.get("ollama_llm_model", "qwen3:1.7b"),
-        embedding_model=vs.get("embedding_model", "qwen3-embedding"),
-        priority=1,
-    )]
+    return [OllamaBackend(name="local", auth=None, **_legacy_backend_cfg(vs))]
 
 
 def get_client(config: dict = None) -> OllamaClient:
@@ -807,7 +956,8 @@ def get_client(config: dict = None) -> OllamaClient:
     if config is None:
         config = layered_config(CONFIG_PATH)
 
-    backends = _build_backends_from_config(config)
+    # 設定了記憶伺服器嵌入埠的機器：伺服器那台 Ollama 排第一順位（effective_backends）
+    backends = _build_backends_from_config(_with_server_backend(config, _org_server_config()))
     _client_instance = OllamaClient(backends)
     return _client_instance
 

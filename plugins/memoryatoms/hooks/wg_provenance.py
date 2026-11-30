@@ -19,6 +19,8 @@
 - 那則原話是開工句（lib/harness_text.is_kickoff_prompt：開工句樣板整則對上，或以「你是…工作 session」開場）→ 不填 Quote：
   開工句是派給這個 session 的指示，不是哪張卡片的使用者原話。貼上的內容（`<pasted_content>`）不是本人打的字，
   lib/provenance.sanitize_quote 會剔掉。Source（session 指標）照補。原卡已有 Quote 一律不動（上面第一條）。
+- 根層（global）與組織層（org）卡片的 Quote 先經 lib/realm_gate.deidentify_quote 去識別（realm 閘同一份名單），
+  去完仍有殘留或太短就不填，quote_skipped=deidentify_<原因>。組織層根取不到時照呼叫的 scope 判層。
 - 任何失敗只記 Logs/guard-provenance.jsonl，不阻斷 hook。
 
 入口：autofill_from_receipt(receipt, input_data, state) → dict（結果摘要，供測試與日誌）。
@@ -37,13 +39,19 @@ _QUOTE_LINE_RE = re.compile(r"^- Quote:\s*\S", re.MULTILINE)
 _SOURCE_LINE_RE = re.compile(r"^- Source:\s*(\S.*)$", re.MULTILINE)
 
 
-def _is_root_layer(path: Path) -> bool:
-    """卡片落在根層（~/.claude 底下：全域、本人跨專案、根層專用）。"""
+def _layer_of(path: Path) -> str:
+    """卡片所在層：CLAUDE_DIR 底下 → "global"；組織層根底下 → "org"；其他（專案層）→ ""。"""
     try:
-        p, home = path.resolve(), CLAUDE_DIR.resolve()
-    except OSError:
-        return False
-    return home in p.parents
+        p = path.resolve()
+        if CLAUDE_DIR.resolve() in p.parents:
+            return "global"
+        from wg_core import org_memory_root
+        org = org_memory_root()
+        if org is not None and org.resolve() in p.parents:
+            return "org"
+    except Exception:
+        pass
+    return ""
 
 
 def _last_turn_prompt(state: Dict[str, Any]) -> str:
@@ -124,7 +132,7 @@ def _last_human_uuid(transcript_path: str) -> Optional[str]:
 
 def autofill_from_receipt(receipt: Dict[str, Any], input_data: Dict[str, Any],
                           state: Dict[str, Any]) -> Dict[str, Any]:
-    """對 receipt 指到的 atom 補 Source／Quote。回傳 {"done": bool, "reason": str, ...}。"""
+    """對 receipt 指到的 atom 補 Source／Quote（create 補兩者；replace 只補 Source，Quote 不自動填）。回傳 {"done": bool, "reason": str, ...}。"""
     out: Dict[str, Any] = {"done": False, "reason": ""}
     try:
         if not receipt or not receipt.get("ok") or receipt.get("op") not in ("create", "replace"):
@@ -152,16 +160,30 @@ def autofill_from_receipt(receipt: Dict[str, Any], input_data: Dict[str, Any],
         quote_raw, opener_uuid, skipped = _turn_quote(input_data, state)
         if skipped:
             out["quote_skipped"] = skipped
+        if receipt.get("op") == "replace":
+            out["quote_skipped"] = "replace"             # 改寫既有卡的那回合原話多半跟卡無關；要原話由呼叫者自己傳 quote
+            quote_raw = ""
         if (input_data.get("tool_input") or {}).get("quote") == "":
             out["quote_skipped"] = "caller_cleared"      # 呼叫者明傳 quote="" 是要清掉，不拿原話補回
             quote_raw = ""
         if quote_raw and is_kickoff_prompt(quote_raw):
             out["quote_skipped"] = "kickoff"
             quote_raw = ""
-        if _is_root_layer(path):
-            # 根層卡片不帶專案名與專案路徑；原話照抄會把它們帶進來
-            from lib.realm_gate import anonymize_projects
-            quote_raw = anonymize_projects(quote_raw)
+        layer = _layer_of(path)
+        if not layer:
+            # 組織層根取不到（設定壞、roots 不是恰一個）時路徑認不出層：照呼叫時的 scope 判，org 卡不當專案層原樣寫
+            tscope = str((input_data.get("tool_input") or {}).get("scope") or "")
+            layer = tscope if tscope in ("global", "org") else ""
+        if layer and quote_raw.strip():
+            # 根層（global）與組織層（org）卡片不帶專案名與專案路徑；原話照抄會把它們帶進來。
+            # 用 realm 閘同一份名單去識別、去完再掃一次，有殘留就不填（fail-closed）
+            from lib.realm_gate import deidentify_quote
+            cleaned, why = deidentify_quote(quote_raw, cwd=str(input_data.get("cwd") or "") or None, layer=layer)
+            if cleaned is None:
+                out["quote_skipped"] = "deidentify_" + why
+                quote_raw = ""
+            else:
+                quote_raw = cleaned
         quote_clean = usable_quote(quote_raw)
         if not quote_clean and sanitize_quote(quote_raw):
             out["quote_skipped"] = "too_short"           # 「A」這類一兩個字的回覆說不出卡從哪來

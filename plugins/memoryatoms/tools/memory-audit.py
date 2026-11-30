@@ -25,6 +25,7 @@ if sys.stderr.encoding != 'utf-8':
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -52,7 +53,7 @@ from lib.atom_spec import (
     SKIP_DIRS, SKIP_PREFIXES, REQUIRED_METADATA, OPTIONAL_METADATA,
     REQUIRED_SECTIONS, KNOWLEDGE_SECTIONS, VALID_CONFIDENCE,
     INDEX_MAX_LINES, PROJECT_INDEX_MAX_LINES, ATOM_MAX_LINES, TRIGGER_MIN, TRIGGER_MAX,
-    MEMORY_INDEX,
+    MEMORY_INDEX, FILENAME_MAX_BYTES,
     parse_depends, resolve_depends_path, classify_depends_path, depends_base_for_file, depends_warnings, evidence_warning,
     parse_frontmatter,
 )
@@ -136,6 +137,7 @@ class AtomMetadata:
     evolution_entries: int = 0
     raw_metadata: Dict[str, str] = field(default_factory=dict)
     is_claude_native: bool = False    # True if --- YAML frontmatter (Claude auto-memory)
+    sidecar_name_bytes: int = 0       # >0：<卡>.access.json 檔名位元組數過長（Linux ENAMETOOLONG），該卡略過使用紀錄相關判斷
     had_bad_eol: bool = False         # Fix B: 原始檔含 \r\r\n（雙CR）損壞行尾 → emit warning
     # Optional fields (all with graceful fallback)
     atom_type: str = "semantic"       # semantic/episodic/procedural
@@ -282,7 +284,11 @@ def parse_atom_file(path: Path, layer_name: str) -> AtomMetadata:
     try:
         from lib.atom_access import read_access
         acc = read_access(path)
-    except (ImportError, OSError):
+    except OSError as e:
+        acc = {}
+        if e.errno == errno.ENAMETOOLONG:
+            atom.sidecar_name_bytes = len(path.with_suffix(".access.json").name.encode("utf-8"))
+    except ImportError:
         acc = {}
 
     raw_date = acc.get("last_used") or atom.raw_metadata.get("Last-used", "").strip()
@@ -444,6 +450,10 @@ def validate_format(atom: AtomMetadata) -> List[Issue]:
     if atom.is_claude_native:
         return issues
 
+    if atom.sidecar_name_bytes:
+        issues.append(Issue(rel, "warning", "format",
+                            t("cli.memory_audit.filename_too_long", name_bytes=atom.sidecar_name_bytes, limit=FILENAME_MAX_BYTES, stem=atom.file_path.stem)))
+
     # Fix B: 行尾損壞（\r\r\n）— 修而不掩，emit warning 讓使用者知曉並修原始檔
     if atom.had_bad_eol:
         issues.append(Issue(rel, "warning", "format", t("cli.memory_audit.eol_damaged")))
@@ -455,12 +465,12 @@ def validate_format(atom: AtomMetadata) -> List[Issue]:
     # Required metadata
     for key in REQUIRED_METADATA:
         if key not in atom.raw_metadata:
-            issues.append(Issue(rel, "error", "format", t("cli.memory_audit.missing_field", key=key)))
+            issues.append(Issue(rel, "error", "format", t("cli.memory_audit.missing_field", field=key)))
 
     # 清單外欄位（拼錯的欄名會被讀取端靜默忽略，這裡浮出）
     for key in atom.raw_metadata:
         if key not in REQUIRED_METADATA and key not in OPTIONAL_METADATA:
-            issues.append(Issue(rel, "warning", "format", t("cli.memory_audit.unknown_field", key=key)))
+            issues.append(Issue(rel, "warning", "format", t("cli.memory_audit.unknown_field", field=key)))
 
     # Confidence value
     if atom.confidence and atom.confidence not in VALID_CONFIDENCE:
@@ -516,7 +526,7 @@ def _depends_by_level(atom: AtomMetadata) -> Dict[str, List[Dict[str, str]]]:
         return out
     base = depends_base_for_file(atom.file_path)
     for e in parse_depends(raw):
-        if e["type"] != "path" or not e["value"]:
+        if e["type"] not in ("path", "exists") or not e["value"]:
             continue
         level, resolved = classify_depends_path(e["value"], base=base)
         if level in out:
@@ -547,6 +557,8 @@ def _archive_candidate(atom: AtomMetadata, today: date, config: Dict[str, Any]) 
     """同 hooks/wg_atoms._self_iterate_atoms 的封存判定：archive_score < archive_score_threshold。
     回 wg_atoms.apply_selective_forget 吃的候選 dict（atom/path/score/last_used/confirmations）。"""
     from lib.atom_access import read_access, usefulness_stats
+    if atom.sidecar_name_bytes:
+        return None
     try:
         from wg_atoms import archive_score
     except ImportError:
@@ -596,6 +608,8 @@ def suggest_promotions(atom: AtomMetadata, usefulness: Optional[Dict[str, Any]] 
     （promote_usefulness_config：含本機覆寫，和 atom_promote、SessionEnd 同一套分層）。"""
     if usefulness is None:
         usefulness = promote_usefulness_config(CLAUDE_DIR / "workflow" / "config.json")
+    if atom.sidecar_name_bytes:
+        return None
     chk = promote_check(read_access(atom.file_path), atom.confidence, usefulness)
     if chk is None or not chk["eligible"]:
         return None
@@ -734,6 +748,9 @@ def detect_duplicates(all_atoms: List[AtomMetadata]) -> List[DuplicatePair]:
             # 兩個不同專案層之間不算重複：注入候選池只含「全域 + 當前專案」，
             # 他專案 atom 永遠不會與本專案同時出現在模型眼前
             if a.layer_name != b.layer_name and "global" not in (a.layer_name, b.layer_name):
+                continue
+            # 一張寫了取代另一張：被取代者照設計留檔不注入，不是重複
+            if a.file_path.stem in b.supersedes or b.file_path.stem in a.supersedes:
                 continue
 
             # Title match — 同 (scope_label, normalized title) 才算重複；

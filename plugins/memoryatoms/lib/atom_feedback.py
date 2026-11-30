@@ -6,6 +6,7 @@
     （.access.json 的 useful_hits=α / used_fail=β，晉升看它的 Wilson 下界）。
   - fold：掃 _votes/*.jsonl，把別人／別台機器投的、本機還沒套過的票套進本機 sidecar。
     已套清單存本機 <memory_root>/_meta/feedback-votes-applied.json（不進版控），重跑冪等。
+    逐票判定（壞票、已套、卡不在、該套）走共用純邏輯 lib/memory_server_logic.fold_vote_steps，這裡只讀票、寫 sidecar。
 
 怎麼跑（stdout 一行 JSON，失敗 exit 1、error 印 stderr）：
   python -m lib.atom_feedback vote <atom.md> --verdict helpful|misleading [--by X] [--note ...] [--source mcp]
@@ -22,7 +23,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from . import atom_access
 from .atom_access import (
@@ -31,8 +32,8 @@ from .atom_access import (
 from .atom_io import GLOBAL_MEMORY_DIR, _atomic_write
 from .atom_locations import LOCAL_ATOMS_DIR, LEGACY_LOCAL_ATOMS_DIR
 from .atom_spec import parse_frontmatter
+from .memory_server_logic import VERDICTS, VOTE_APPLY, fold_vote_steps
 
-VERDICTS = ("helpful", "misleading")
 FEEDBACK_SOURCE = "user:feedback"
 _PROJECT_MARK = "/.claude/memory/"
 
@@ -146,35 +147,31 @@ def promote_check_card(atom_path: Path, access: Optional[Dict[str, Any]] = None)
     return promote_check(read_access(atom_path) if access is None else access, confidence, promote_usefulness_config())
 
 
+def _read_votes(votes_dir: Path) -> Iterator[Any]:
+    """依檔名順序逐行讀票；空行略過，JSON 壞掉的行給 None（純邏輯會算成壞票）。"""
+    for vf in sorted(votes_dir.glob("*.jsonl")):
+        for line in vf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                yield None
+
+
 def _fold_root(root: Path, out: Dict[str, Any]) -> None:
     votes_dir = root / "_votes"
     if not votes_dir.is_dir():
         return
     applied = _load_applied(root)
     before = len(applied)
-    for vf in sorted(votes_dir.glob("*.jsonl")):
-        for line in vf.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                v = json.loads(line)
-                vid, rel, verdict = v["id"], v["path_rel"], v["verdict"]
-            except (ValueError, KeyError, TypeError):
-                out["bad_lines"] += 1
-                continue
-            if verdict not in VERDICTS:
-                out["bad_lines"] += 1
-                continue
-            if vid in applied:
-                out["skipped"] += 1
-                continue
-            atom_path = root / rel
-            if not atom_path.exists():
-                out["missing"] += 1
-                continue
-            _apply(atom_path, verdict)
+    steps = fold_vote_steps(_read_votes(votes_dir), applied, exists=lambda rel: (root / rel).exists())
+    for step, value in steps:   # 一票判完就寫，順序與失敗時留下的狀態同逐行迴圈
+        if step == VOTE_APPLY:
+            vid, rel, verdict = value
+            _apply(root / rel, verdict)
             applied.add(vid)
-            out["applied"] += 1
+        out[step] += 1
     if len(applied) != before:
         _save_applied(root, applied)
 

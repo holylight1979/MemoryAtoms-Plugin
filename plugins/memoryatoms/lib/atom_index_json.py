@@ -22,9 +22,15 @@ realm 自動搬移照它擋（lib/atom_locations.ENTRY_BOUND_STAYS_CORE）。
 - save_index_with_mirror(mem_dir, data)：JSON 先、md 鏡像後，兩份由同一份 data 產生
 - regenerate_atom_index_md(mem_dir) -> 同步重生 _ATOM_INDEX.md 作為人類可讀 deprecated view
 - has_indexable_cards(mem_dir) -> bool：磁碟上有沒有該登記的卡（索引讀成 0 筆時分「還沒有卡」與「索引壞了」）
+- index_lock(mem_dir)：這層索引的跨行程寫鎖（可重入；逾時告警後照做）
 
 換檔與讀檔對 PermissionError 稍等重試（Windows：別的行程正開著索引讀時 os.replace 會 WinError 5，
 剛被換掉的檔讀起來也會短暫拒絕存取）。
+
+跨行程寫鎖 index_lock(mem_dir)：「讀索引→改→寫回（私人索引、共用索引、鏡像）」整段在鎖內，兩個行程同時寫卡
+不會一個蓋掉另一個剛加的列。本模組會寫回的函式自己拿；呼叫端先 load、後 save_index_with_mirror 時，
+要把兩步包在同一個 with index_lock(mem_dir) 裡，否則中間被別人寫進的列仍會被蓋掉。讀取端（hook 注入）不拿鎖：
+換檔是原子換名，讀到的一定是某一版完整的檔。
 
 舊 _ATOM_INDEX.md 仍由本模組生成（保留人類可讀視圖過渡期），
 但唯一機器源是 JSON；hooks/MCP/lib 統一走本模組。
@@ -42,7 +48,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -88,6 +96,9 @@ SCHEMA_VERSION = "1.0"
 TRIGGER_MAX_LEN = 30  # validate_index 與 write funnel 共用（寫入當下即驗，不留到後續操作才爆）
 BUSY_RETRIES = 5      # 索引被別的行程開著時最多試幾次
 BUSY_WAIT_S = 0.2     # 每次之間等多久
+INDEX_LOCK_SUFFIX = ".lock"   # 寫鎖旁檔：<mem_dir>/_atom_index.json.lock
+INDEX_LOCK_WAIT_S = 10.0      # 寫鎖最多等幾秒，逾時告警後不加鎖照做（index_lock）
+INDEX_LOCK_POLL_S = 0.01      # 每次試鎖之間等多久
 
 
 def retry_busy(op: Callable[[], Any]) -> Any:
@@ -100,6 +111,115 @@ def retry_busy(op: Callable[[], Any]) -> Any:
             if attempt == BUSY_RETRIES - 1:
                 raise
             time.sleep(BUSY_WAIT_S)
+
+
+def _lock_byte(fh, *, unlock: bool = False) -> None:
+    """鎖檔第 0 個位元組，不等待，拿不到丟 OSError（同 lib/atom_io._lock_byte；本模組只依賴 stdlib 故自帶一份）。"""
+    if sys.platform == "win32":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class _HeldIndexLock:
+    """一個鎖檔在本行程裡的持有狀態。thread_lock 擋同行程別的執行緒；depth 讓同一執行緒巢狀進入時只在最外層碰檔鎖。"""
+
+    def __init__(self) -> None:
+        self.thread_lock = threading.RLock()
+        self.depth = 0
+        self.fh = None
+        self.status = "ok"
+
+
+_held_index_locks: Dict[str, _HeldIndexLock] = {}
+_held_index_locks_guard = threading.Lock()
+
+
+def _wait_for_byte_lock(fh, deadline: float) -> None:
+    """每 INDEX_LOCK_POLL_S 試一次鎖第 0 個位元組，過了 deadline 丟 TimeoutError。"""
+    while True:
+        try:
+            _lock_byte(fh)
+            return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"still held by another process after {INDEX_LOCK_WAIT_S}s")
+            time.sleep(INDEX_LOCK_POLL_S)
+
+
+def _take_index_file_lock(lock_path: Path, deadline: float):
+    """開旁檔並鎖住 → (fh, "ok")；拿不到 → stderr 一行告警、(None, "lock_timeout"／"lock_unavailable")。
+    mkdir、開檔都在 try 裡：鎖本身壞掉不能讓寫卡整筆失敗，但一定要出聲。"""
+    fh = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "ab")
+        _wait_for_byte_lock(fh, deadline)
+        return fh, "ok"
+    except OSError as e:   # TimeoutError 也是 OSError
+        status = "lock_timeout" if isinstance(e, TimeoutError) else "lock_unavailable"
+        print(f"[atom_index_json] {status}: {lock_path} ({e}); writing the index without the lock", file=sys.stderr)
+        if fh is not None:
+            fh.close()
+        return None, status
+
+
+def _release_index_file_lock(held: "_HeldIndexLock") -> None:
+    """最外層離開時解鎖並關旁檔；解鎖失敗不冒錯（檔關掉鎖就跟著掉）。"""
+    if held.fh is None:
+        return
+    try:
+        _lock_byte(held.fh, unlock=True)
+    except OSError:
+        pass
+    held.fh.close()
+    held.fh = None
+
+
+def _index_lock_key(lock_path: Path) -> str:
+    """本行程認鎖用的鍵：實體路徑（resolve 解開 8.3 短名、符號連結），再 normcase 去大小寫。
+    檔鎖本身認的是實體檔；鍵若只看字面，同一層拼成長名、短名就分成兩份持有狀態，巢狀時用新開的檔把手去鎖自己手上的位元組。"""
+    try:
+        return os.path.normcase(str(Path(lock_path).resolve()))
+    except OSError:   # 解析不了（權限、怪路徑）：退字面絕對路徑，最差是巢狀時逾時告警後照做
+        return os.path.normcase(os.path.abspath(lock_path))
+
+
+@contextmanager
+def index_lock(mem_dir: Path):
+    """這層記憶目錄的索引寫鎖（跨行程＋跨執行緒，可重入）；yield 狀態字串："ok"、"lock_timeout"、"lock_unavailable"。
+
+    範圍：讀索引→改→寫回整段，不只寫檔那一下；只鎖寫檔的話，兩邊各自讀到舊版、各加一列，後寫的照樣蓋掉先寫的。
+    鎖旁檔 <mem_dir>/_atom_index.json.lock，鎖第 0 個位元組；旁檔不刪：刪了別人手上的鎖就分成兩把（同 atom_io._audit_lock）。
+    每 10ms 試一次，最多等 INDEX_LOCK_WAIT_S 秒；拿不到 → stderr 告警（含 lock_timeout 字樣）後不加鎖照做：
+    寧可冒一次漏列（sync-atom-index --add-from-frontmatter 補得回），也不讓 hook 卡死、卡片寫不進去。
+    同一執行緒巢狀進入（upsert_atom → save_index_with_mirror → save_atom_index_json）只在最外層碰檔鎖；
+    認「同一把」用解開 8.3 短名與連結後的實體路徑（_index_lock_key），內外層拼法不同也不會自己等自己。"""
+    lock_path = Path(mem_dir) / (ATOM_INDEX_JSON + INDEX_LOCK_SUFFIX)
+    key = _index_lock_key(lock_path)
+    with _held_index_locks_guard:
+        held = _held_index_locks.setdefault(key, _HeldIndexLock())
+    deadline = time.monotonic() + INDEX_LOCK_WAIT_S
+    if not held.thread_lock.acquire(timeout=INDEX_LOCK_WAIT_S):
+        print(f"[atom_index_json] lock_timeout: {lock_path} (another thread of this process held it for "
+              f"{INDEX_LOCK_WAIT_S}s); writing the index without the lock", file=sys.stderr)
+        yield "lock_timeout"
+        return
+    try:
+        if held.depth == 0:
+            held.fh, held.status = _take_index_file_lock(lock_path, deadline)
+        held.depth += 1
+        try:
+            yield held.status
+        finally:
+            held.depth -= 1
+            if held.depth == 0:
+                _release_index_file_lock(held)
+    finally:
+        held.thread_lock.release()
 
 
 def find_index_dir(path: Path) -> Optional[Path]:
@@ -203,16 +323,23 @@ def _is_root_layer(mem_dir: Path) -> bool:
         return False
 
 
-def _is_personal_row(a: Any) -> bool:
+def is_personal_row(a: Any) -> bool:
+    """索引列（或任何帶 path 的 dict，如漂移報告的一項）是不是根層個人卡。"""
     return isinstance(a, dict) and _norm_index_path(a.get("path")).startswith(PERSONAL_ROW_PREFIX)
+
+
+def has_personal_index(mem_dir: Path) -> bool:
+    """這份 memory/ 有沒有本機私人索引。pull 下來的 repo 複本一定沒有（不進版控、沒人在那台開場補登記），
+    對複本健檢時個人卡「沒登記」不算漂移。"""
+    return (Path(mem_dir) / PERSONAL_DIR / PERSONAL_INDEX_JSON).is_file()
 
 
 def _split_personal(mem_dir: Path, data: Dict[str, Any]) -> tuple:
     """根層 → (進共用索引的 data, 私人列)；其他層不分流 → (原 data, None)。"""
     if not _is_root_layer(mem_dir):
         return data, None
-    personal = [a for a in data["atoms"] if _is_personal_row(a)]
-    return {**data, "atoms": [a for a in data["atoms"] if not _is_personal_row(a)]}, personal
+    personal = [a for a in data["atoms"] if is_personal_row(a)]
+    return {**data, "atoms": [a for a in data["atoms"] if not is_personal_row(a)]}, personal
 
 
 def _save_personal_rows(mem_dir: Path, rows: List[Any]) -> None:
@@ -280,14 +407,15 @@ def has_indexable_cards(mem_dir: Path) -> bool:
 def save_atom_index_json(mem_dir: Path, data: Dict[str, Any]) -> None:
     """私人列先落檔：後面共用索引換檔失敗時舊列還在，不會有一筆兩邊都找不到。"""
     shared, personal = _split_personal(mem_dir, data)
-    if personal is not None:
-        _save_personal_rows(mem_dir, personal)
     p = mem_dir / ATOM_INDEX_JSON
-    born = not p.exists()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    _write_text_lf(
-        p, json.dumps(shared, ensure_ascii=False, indent=2, sort_keys=False)
-    )
+    with index_lock(mem_dir):
+        if personal is not None:
+            _save_personal_rows(mem_dir, personal)
+        born = not p.exists()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _write_text_lf(
+            p, json.dumps(shared, ensure_ascii=False, indent=2, sort_keys=False)
+        )
     if born:
         _on_index_born(mem_dir)
 
@@ -335,7 +463,7 @@ def dedup_triggers(triggers, *, lower: bool = False) -> List[str]:
 
 
 def validate_depends(depends: Any) -> List[str]:
-    """索引 depends 欄：list[str]，每條 strip 後非空；其他型別／元素一律 ValueError（寫入當下即拒，不留到 validate_index 才爆）。"""
+    """索引 depends 欄：list[str]，每條 strip 後非空；`exists:` 前綴後必有路徑；其他型別／元素一律 ValueError（寫入當下即拒，不留到 validate_index 才爆）。"""
     if not isinstance(depends, list):
         raise ValueError(f"depends must be a list of str, got {type(depends).__name__}")
     out: List[str] = []
@@ -343,9 +471,21 @@ def validate_depends(depends: Any) -> List[str]:
         if not isinstance(d, str):
             raise ValueError(f"depends item must be str, got {type(d).__name__}: {d!r}")
         s = d.strip()
+        if s.startswith("exists:") and not s[len("exists:"):].strip():
+            raise ValueError(f"depends item 'exists:' needs a path after the prefix: {d!r}")
         if s and s not in out:
             out.append(s)
     return out
+
+
+def _load_for_rewrite(mem_dir: Path) -> Dict[str, Any]:
+    """整份寫回前讀索引：strict，檔在卻讀不到就 stderr 一行並丟 OSError。
+    寬鬆讀會把「暫時讀不到」當成空索引，接著整份寫回＝把整個索引抹成只剩這一筆。"""
+    try:
+        return load_atom_index_json(mem_dir, strict=True)
+    except OSError as e:
+        print(f"[atom_index_json] index not rewritten: {e}", file=sys.stderr)
+        raise
 
 
 def upsert_atom(
@@ -373,12 +513,15 @@ def upsert_atom(
     續存，改名者只動自己這一顆。兩者都是加法欄位：舊版工具讀不到就當沒有，故 schema 不升版。
 
     `entry` ＝這顆是哪幾個切入點的判準卡，來自 atom 的 `- Entry:` 行；同 related：None＝沿用既有、`[]`＝移除鍵。
+
+    索引檔在卻讀不到（被別的行程不共用地開著、權限）→ stderr 一行後丟 OSError，什麼都不寫（_load_for_rewrite）。
     """
-    data = load_atom_index_json(mem_dir)
-    if not apply_upsert(data, name, path, triggers, scope, last_used=last_used, depends=depends,
-                        related=related, aka=aka, entry=entry):
-        return False
-    save_index_with_mirror(mem_dir, data)
+    with index_lock(mem_dir):
+        data = _load_for_rewrite(mem_dir)
+        if not apply_upsert(data, name, path, triggers, scope, last_used=last_used, depends=depends,
+                            related=related, aka=aka, entry=entry):
+            return False
+        save_index_with_mirror(mem_dir, data)
     return True
 
 
@@ -465,10 +608,7 @@ def _norm_index_path(p: object) -> str:
 def delete_atom(mem_dir: Path, name: str, path: Optional[str] = None) -> bool:
     """刪索引條目。path=None → 刪所有同名條目（搬移／重建索引等 caller 自己已確認唯一）；
     給 path → 只刪 name 與 path 都相符的條目：shared/dup.md 與 personal/u/dup.md 同名共存時，
-    退役其中一顆不能把另一顆的索引條目一起抹掉。"""
-    data = load_atom_index_json(mem_dir)
-    atoms = data["atoms"]
-    before = len(atoms)
+    退役其中一顆不能把另一顆的索引條目一起抹掉。索引檔在卻讀不到 → 同 upsert_atom 丟 OSError、什麼都不寫。"""
     want = _norm_index_path(path) if path is not None else None
 
     def _hit(a: Dict[str, Any]) -> bool:
@@ -476,10 +616,14 @@ def delete_atom(mem_dir: Path, name: str, path: Optional[str] = None) -> bool:
             return False
         return want is None or _norm_index_path(a.get("path")) == want
 
-    data["atoms"] = [a for a in atoms if not _hit(a)]
-    if len(data["atoms"]) == before:
-        return False
-    save_index_with_mirror(mem_dir, data)
+    with index_lock(mem_dir):
+        data = _load_for_rewrite(mem_dir)
+        atoms = data["atoms"]
+        before = len(atoms)
+        data["atoms"] = [a for a in atoms if not _hit(a)]
+        if len(data["atoms"]) == before:
+            return False
+        save_index_with_mirror(mem_dir, data)
     return True
 
 
@@ -490,13 +634,14 @@ def save_index_with_mirror(mem_dir: Path, data: Dict[str, Any]) -> None:
     鏡像每次都由整份 data 重生，下一次任何索引寫入（或 sync-atom-index --add-from-frontmatter 重跑）就補回。
     不回頭重讀 JSON 產生鏡像：重讀撞上別的行程搶檔會讀成空索引，生出一份空鏡像。"""
     md_text = render_atom_index_md(_split_personal(mem_dir, data)[0])
-    save_atom_index_json(mem_dir, data)
-    try:
-        _write_text_lf(mem_dir / ATOM_INDEX_MD, md_text)
-    except OSError as e:
-        print(i18n.t("hook.atom_index_json.mirror_stale", index_json=ATOM_INDEX_JSON, index_md=ATOM_INDEX_MD, error=e),
-              file=sys.stderr)
-        raise
+    with index_lock(mem_dir):   # JSON 與鏡像同一把鎖：別的行程不會在兩次換檔之間插進另一版
+        save_atom_index_json(mem_dir, data)
+        try:
+            _write_text_lf(mem_dir / ATOM_INDEX_MD, md_text)
+        except OSError as e:
+            print(i18n.t("hook.atom_index_json.mirror_stale", index_json=ATOM_INDEX_JSON, index_md=ATOM_INDEX_MD,
+                         error=e), file=sys.stderr)
+            raise
 
 
 def atom_index_md_stale(mem_dir: Path, data: Dict[str, Any]) -> bool:
@@ -511,8 +656,9 @@ def atom_index_md_stale(mem_dir: Path, data: Dict[str, Any]) -> bool:
 
 def regenerate_atom_index_md(mem_dir: Path) -> None:
     """Regenerate _ATOM_INDEX.md from JSON (human-readable mirror, deprecated)."""
-    shared = _split_personal(mem_dir, load_atom_index_json(mem_dir))[0]
-    _write_text_lf(mem_dir / ATOM_INDEX_MD, render_atom_index_md(shared))
+    with index_lock(mem_dir):
+        shared = _split_personal(mem_dir, load_atom_index_json(mem_dir))[0]
+        _write_text_lf(mem_dir / ATOM_INDEX_MD, render_atom_index_md(shared))
 
 
 def render_atom_index_md(data: Dict[str, Any]) -> str:

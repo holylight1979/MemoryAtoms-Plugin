@@ -1,7 +1,7 @@
 """
 wg_atoms_realm.py — Realm 自動歸類搬移 sweep：載入分類工具、讀卡摘要供判定、掃文件引用、SessionEnd 把卡搬到該去的範疇。
 
-誰叫它：SessionEnd 經 wg_atoms 呼叫。
+誰叫它：SessionEnd 經 wg_atoms 呼叫；記憶伺服器端經 plan_realm_moves（唯讀出口）。
 純搬移自 wg_atoms.py，函式本體未改；hooks/wg_atoms.py 仍 re-export 這裡的名稱。
 """
 
@@ -150,6 +150,66 @@ def _scan_doc_refs(moved: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     return refs
 
 
+def _realm_sweep_ready(config: Dict[str, Any]) -> bool:
+    """這輪能不能做歸類掃描：分類工具與詞表都載入（詞表沒載入就判不出保護名，開場紅字已講），且設定明寫 realm.auto_migrate=true
+    （沒寫＝關，同 lib/atom_io.auto_local_enabled）。sweep 與 plan_realm_moves 共用。"""
+    if (classify_realm is None or is_local_realm_path is None or load_atom_index_json is None
+            or entry_bound_ids is None or core_protected_source() != "json"):
+        return False
+    return bool(config.get("realm", {}).get("auto_migrate", False))
+
+
+def _realm_candidate(entry: Dict[str, Any], learned: Dict[str, str]) -> Optional[tuple]:
+    """一筆全域索引條目要不要進歸類判定：回 (詞庫判定 rc, 詞庫是否判 local)；不進就回 None。
+    不進的：沒名字、已在 local、本人跨專案 personal、未確認的自動萃取碎片、核心保護名。sweep 與 plan_realm_moves 共用。"""
+    name = entry.get("name", "")
+    path = entry.get("path", "")
+    if not name or is_local_realm_path(path):
+        return None  # 已 local，跳過（idempotent）
+    if scope_from_rel_path(path, "global").startswith("personal:"):
+        return None  # 本人跨專案 personal：只給本人，不進 realm 搬移
+    if _is_unconfirmed_autocapture(entry):
+        return None  # P2: 未確認 auto-capture 碎片 → defer（不搬、不喚 LLM 學詞，斷詞庫污染源）
+    rc = classify_realm(name, entry.get("triggers", []), extra_lexicon=learned or None)
+    if rc.get("protected"):
+        return None  # 核心保護硬擋：永不喚 LLM、永不搬
+    return rc, rc.get("realm") == "local"
+
+
+def plan_realm_moves(config: Dict[str, Any]) -> Dict[str, Any]:
+    """唯讀出口：這輪 sweep 的詞庫段會搬哪些卡。不喚 LLM、不學詞、不寫帳、不搬檔（落點用 set_realm 的 dry_run 算）。
+
+    回 {"moves": [{slug, domain, via, from, to}], "needs_llm": [詞庫沒命中、要靠 LLM 判的卡名],
+        "held": [{slug, entry}]（ENTRY_BOUND_STAYS_CORE 擋下的）, "error": 字串（載不到搬移工具時）}。
+    判定與 sweep 同一套（_realm_sweep_ready、_realm_candidate、entry_bound_ids、set_realm）。"""
+    out: Dict[str, Any] = {"moves": [], "needs_llm": [], "held": [], "error": ""}
+    if not _realm_sweep_ready(config):
+        return out
+    mod = _load_tool_module("atom-set-realm.py", "atom_set_realm")
+    if mod is None:
+        out["error"] = "atom-set-realm.py not loadable"
+        return out
+    learned = load_learned_lexicon() if load_learned_lexicon else {}
+    for a in load_atom_index_json(MEMORY_DIR).get("atoms", []):
+        cand = _realm_candidate(a, learned)
+        if cand is None:
+            continue
+        rc, lex_local = cand
+        name, path = a.get("name", ""), a.get("path", "")
+        if not lex_local:
+            out["needs_llm"].append(name)
+            continue
+        entry_ids = entry_bound_ids(a, CLAUDE_DIR / path)
+        if entry_ids:
+            out["held"].append({"slug": name, "entry": entry_ids})
+            continue
+        res = mod.set_realm(name, domain=rc.get("domain"), dry_run=True)
+        if res.get("ok") and not res.get("noop"):
+            out["moves"].append({"slug": name, "domain": rc.get("domain"), "via": "lex",
+                                 "from": res.get("from"), "to": res.get("to")})
+    return out
+
+
 def _sweep_realm_auto_migrate(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     """SessionEnd：掃全域 core atom，自動歸 local（drift 補捉）。非熱路徑。
 
@@ -162,12 +222,9 @@ def _sweep_realm_auto_migrate(config: Dict[str, Any]) -> List[Dict[str, Any]]:
       可 undo（--to-core）；max_per_session 限額；搬移寫 marker（含 via + doc-ref）不靜默。
     回 list of {slug, domain, from, to, via}（空 = 無搬移）。
     """
-    if (classify_realm is None or is_local_realm_path is None or load_atom_index_json is None
-            or entry_bound_ids is None or core_protected_source() != "json"):   # 詞表沒載入：判不出保護名，這輪不搬（開場紅字已講）
+    if not _realm_sweep_ready(config):
         return []
     realm_cfg = config.get("realm", {})
-    if not realm_cfg.get("auto_migrate", False):   # 只有明寫 true 才掃；沒寫＝關（同 lib/atom_io.auto_local_enabled）
-        return []
 
     llm_cfg = realm_cfg.get("llm_fallback", {})
     llm_enabled = bool(llm_cfg.get("enabled", False))
@@ -191,16 +248,10 @@ def _sweep_realm_auto_migrate(config: Dict[str, Any]) -> List[Dict[str, Any]]:
         for a in data.get("atoms", []):
             name = a.get("name", "")
             path = a.get("path", "")
-            if not name or is_local_realm_path(path):
-                continue  # 已 local，跳過（idempotent）
-            if scope_from_rel_path(path, "global").startswith("personal:"):
-                continue  # 本人跨專案 personal：只給本人，不進 realm 搬移
-            if _is_unconfirmed_autocapture(a):
-                continue  # P2: 未確認 auto-capture 碎片 → defer（不搬、不喚 LLM 學詞，斷詞庫污染源）
-            rc = classify_realm(name, a.get("triggers", []), extra_lexicon=learned or None)
-            if rc.get("protected"):
-                continue  # 核心保護硬擋：永不喚 LLM、永不搬
-            lex_local = rc.get("realm") == "local"
+            cand = _realm_candidate(a, learned)
+            if cand is None:
+                continue
+            rc, lex_local = cand
             if not lex_local and (llm_mod is None or llm_calls >= max_llm):
                 continue  # LLM 未啟用 / 額度用罄 → 留 core（defer）
             entry_ids = entry_bound_ids(a, CLAUDE_DIR / path)

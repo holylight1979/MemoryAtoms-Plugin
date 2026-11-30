@@ -7,7 +7,7 @@ assistant 文字＝type=="assistant" 的紀錄裡 message.content 清單中 type
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 def parse_record(raw: Union[str, bytes]) -> Optional[Dict[str, Any]]:
@@ -54,6 +54,22 @@ def last_assistant_text_in(text: str, min_chars: int = 1) -> str:
         if blocks:
             last = blocks[-1]
     return last
+
+
+def assistant_texts_with_time(path: Union[str, Path]) -> List[Tuple[str, str]]:
+    """讀檔一遍：每筆有文字區塊的 assistant 紀錄 → (紀錄的 timestamp, 它最後一個文字區塊)，依檔內順序。
+    取法同 last_assistant_text（只看 text 區塊，工具呼叫、工具結果不算）；讀不到（OSError／非 UTF-8）回 []。"""
+    out: List[Tuple[str, str]] = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                rec = parse_record(raw)
+                blocks = assistant_text_blocks(rec) if rec is not None else []
+                if blocks:
+                    out.append((str(rec.get("timestamp") or ""), blocks[-1]))
+    except (OSError, UnicodeDecodeError):
+        return []
+    return out
 
 
 def last_assistant_text(path: Union[str, Path], min_chars: int = 1) -> str:

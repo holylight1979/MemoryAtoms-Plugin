@@ -161,13 +161,47 @@ def extract_facts(path: Path) -> List[str]:
             in_knowledge = "知識" in section
             continue
         if in_knowledge and stripped.startswith("- "):
-            # Strip confidence prefix if present
-            bm = BULLET_RE.match(stripped)
-            if bm:
-                facts.append(bm.group(2).strip())
-            else:
-                facts.append(stripped[2:].strip())
+            facts.append(bullet_fact(stripped))
     return [f for f in facts if len(f) > 10]  # Skip trivially short
+
+
+def bullet_fact(line: str) -> str:
+    """純函式：一行知識 bullet（「- [臨] 句子」或「- 句子」）→ 句子本身，即 extract_facts 回的形狀。
+    向量服務的 chunk 原文帶著 bullet 與信心前綴，比對卡上的句子前先過這支。不是 bullet 的照原樣去頭尾空白。"""
+    stripped = line.strip()
+    bm = BULLET_RE.match(stripped)
+    if bm:
+        return bm.group(2).strip()
+    return stripped[2:].strip() if stripped.startswith("- ") else stripped
+
+
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
+
+
+def atom_links(path: Path) -> Dict[str, Any]:
+    """唯讀：一張卡提到哪些卡 → {related: [Related 列的卡名], source: Source 行原文, wikilinks: [內文 [[...]] 的卡名],
+    supersedes: [Supersedes 列的卡名（這張取代的舊卡）], status: Status 行原文}。讀不到檔回空。
+    給遠端呼叫端（記憶伺服器的衝突偵測）判兩張卡是否互相引用；本機流程不呼叫。"""
+    out: Dict[str, Any] = {"related": [], "source": "", "wikilinks": [], "supersedes": [], "status": ""}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return out
+    for line in text.splitlines():
+        m = META_RE.match(line.strip())
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if key == "Related" and not out["related"]:
+            out["related"] = [v.strip().strip("[]").strip() for v in val.split(",") if v.strip().strip("[]").strip()]
+        elif key == "Source" and not out["source"]:
+            out["source"] = val
+        elif key == "Supersedes" and not out["supersedes"]:
+            out["supersedes"] = [Path(v.strip().strip("[]")).stem for v in val.split(",") if v.strip().strip("[]")]
+        elif key == "Status" and not out["status"]:
+            out["status"] = val
+    out["wikilinks"] = [w.strip() for w in WIKILINK_RE.findall(text) if w.strip()]
+    return out
 
 
 # ─── Vector Service Query ────────────────────────────────────────────────────
@@ -194,45 +228,125 @@ def vector_search(query: str, top_k: int = 10, min_score: float = 0.40) -> List[
         return []
 
 
+WRITE_CHECK_REMOTE_TIMEOUT_S = 5   # 衝突偵測問記憶伺服器最多等幾秒（同本機向量查詢的 5 秒）
+
+
+class RemoteSimilarUnavailable(Exception):
+    """本機向量關著、問記憶伺服器的相似卡沒問到（沒設伺服器、這場不連、連不上、逾時、回錯）。訊息＝原因一句。"""
+
+
+def _remote_proxy(project_cwd: Optional[str]) -> Any:
+    """本機向量關著（vector_search.client_vector；接了記憶伺服器的預設）→ 這場的 ServerProxy（lib/server_proxy）；
+    開著、或載不到 ServerProxy（stderr 一行）回 None＝照今天打本機向量服務。"""
+    try:
+        from lib.server_proxy import ServerProxy
+        proxy = ServerProxy.from_config(CLAUDE_DIR, cwd=project_cwd)
+        cfg = layered_config(CONFIG_PATH)
+        return None if proxy.local_vector_on((cfg if isinstance(cfg, dict) else {}).get("vector_search") or {}) else proxy
+    except Exception as e:  # noqa: BLE001
+        print(f"[conflict-detector] memory server proxy unavailable ({type(e).__name__}: {e}); "
+              "using the local vector service", file=sys.stderr)
+        return None
+
+
+WRITE_CHECK_TOP_K = 3   # 衝突偵測看向量前幾名（每張都要本地模型判一次）
+
+
+def write_check_hits(content: str, project_cwd: Optional[str], layers: Optional[List[str]]
+                     ) -> Tuple[List[Dict], List[str]]:
+    """寫入時衝突偵測的向量鄰居（前 WRITE_CHECK_TOP_K 張、相似度 ≥ WRITE_CHECK_VECTOR_MIN）與伺服器沒收的層（本機層名；
+    只看這張要寫進去的那層，lib/server_proxy.write_target_layer；purpose=conflict，伺服器期限 4.5 秒）。
+    本機向量開著照今天打本機服務（不分層、服務沒回應當沒鄰居；沒有「沒收的層」）。關著問記憶伺服器 /vector/similar，只比 layers
+    （MCP 傳寫卡查重同一組層；沒給只比 global），要 2 倍張數：命中換回本機層名、補上本機檔，本機沒有的丟掉、再截回前幾名；
+    補 text（知識段）與 confidence 給後面的判定與回覆用。沒問到丟 RemoteSimilarUnavailable（呼叫端標 skipped＋similarity_unchecked，
+    不當沒衝突）。"""
+    proxy = _remote_proxy(project_cwd)
+    if proxy is None:
+        return vector_search(content, top_k=WRITE_CHECK_TOP_K, min_score=WRITE_CHECK_VECTOR_MIN), []
+    from lib.server_proxy import VECTOR_PURPOSE_CONFLICT, write_target_layer
+    layers = list(layers or ["global"])
+    answer = proxy.vector_similar(content, layers=layers, top_k=2 * WRITE_CHECK_TOP_K,
+                                  timeout_s=WRITE_CHECK_REMOTE_TIMEOUT_S, purpose=VECTOR_PURPOSE_CONFLICT)
+    if answer.reason:
+        raise RemoteSimilarUnavailable(answer.reason)
+    out = []
+    for h in answer.hits:
+        if h.get("score", 0) < WRITE_CHECK_VECTOR_MIN:
+            continue
+        path = Path(h["file_path"])
+        out.append({**h, "text": match_full_text({"file_path": str(path)}, cap=400),
+                    "confidence": parse_atom_meta(path).get("confidence", "")})
+    target = write_target_layer(layers)
+    return out[:WRITE_CHECK_TOP_K], [target] if target in answer.unindexed else []
+
+
 # ─── LLM Conflict Classification ─────────────────────────────────────────────
 
 _LABELS = ("CONTRADICT", "EXTEND", "AGREE", "UNRELATED")
+DUPLICATE = "DUPLICATE"                       # 雙胞：同一件事寫成兩張卡（只有 duplicate=True 的五類判定會回）
+_LABELS_WITH_DUPLICATE = _LABELS + (DUPLICATE,)
 
 
-def parse_label(text: str) -> str:
-    """LLM 回覆 → 四類之一。整句就是一個標籤時直接用；否則取回覆裡**最早出現**的那個標籤
+def parse_label(text: str, labels: Tuple[str, ...] = _LABELS) -> str:
+    """LLM 回覆 → labels 之一（預設四類；五類判定多 DUPLICATE）。整句就是一個標籤時直接用；否則取回覆裡**最早出現**的那個標籤
     （舊版固定先找 CONTRADICT，模型只要提到這個詞就被當矛盾——互補卡誤判的來源之一）。"""
     t = (text or "").strip().upper()
-    if t in _LABELS:
+    if t in labels:
         return t
-    hits = [(t.find(l), l) for l in _LABELS if l in t]
+    hits = [(t.find(l), l) for l in labels if l in t]
     return min(hits)[1] if hits else "UNRELATED"
 
 
-def ollama_classify(fact_a: str, atom_a: str, conf_a: str,
-                    fact_b: str, atom_b: str, conf_b: str) -> str:
-    """Ask LLM to classify relationship. Returns AGREE/CONTRADICT/EXTEND/UNRELATED."""
-    prompt = (
+def _classify_prompt(fact_a: str, atom_a: str, conf_a: str, fact_b: str, atom_b: str, conf_b: str,
+                     duplicate: bool) -> str:
+    """判定樣板。duplicate=False：四類（寫入閘、拉取稽核、本機掃描）；True：五類（記憶伺服器的衝突偵測），
+    多 DUPLICATE，並明寫哪些不算相反（模型只看兩句字面時最常誤判的幾種）。"""
+    head = (
         f"Classify the relationship between two knowledge facts from a memory system.\n\n"
         f"Fact A (from {atom_a}, confidence {conf_a}):\n{fact_a}\n\n"
         f"Fact B (from {atom_b}, confidence {conf_b}):\n{fact_b}\n\n"
-        f"Definitions:\n"
-        f"- CONTRADICT: both cannot be true at the same time about the same thing.\n"
-        f"- EXTEND: same subject, but one adds detail, covers a different part, scope, layer or case, "
-        f"or is an index/pointer to the other. Two facts each describing half of one mechanism are EXTEND, not CONTRADICT.\n"
-        f"- AGREE: they state the same thing.\n"
-        f"- UNRELATED: different subjects.\n"
-        f"Reply with exactly one word: AGREE, CONTRADICT, EXTEND, or UNRELATED.\n"
-        f"/no_think"
+        "Definitions:\n"
     )
+    extend = ("- EXTEND: same subject, but one adds detail, covers a different part, scope, layer or case, "
+              "or is an index/pointer to the other. Two facts each describing half of one mechanism are EXTEND, not CONTRADICT.\n")
+    if not duplicate:
+        return (head
+                + "- CONTRADICT: both cannot be true at the same time about the same thing.\n"
+                + extend
+                + "- AGREE: they state the same thing.\n"
+                + "- UNRELATED: different subjects.\n"
+                + "Reply with exactly one word: AGREE, CONTRADICT, EXTEND, or UNRELATED.\n"
+                + "/no_think")
+    return (head
+            + "- CONTRADICT: both cannot be true at the same time about the same thing under the same conditions.\n"
+            + "- DUPLICATE: the two cards record the same rule, lesson or decision (renamed, split into two cards, "
+              "or the same lesson written twice), so one card would be enough. A duplicate is not a contradiction.\n"
+            + extend
+            + "- AGREE: compatible statements that each keep their own point (not the same rule written twice).\n"
+            + "- UNRELATED: different subjects.\n"
+            + "These are NOT CONTRADICT:\n"
+            + "- a counter-example, the before/after story, or a quote of the same rule;\n"
+            + "- statements under different conditions (case A vs case B) that are each true in their own case.\n"
+            + "Reply with exactly one word: CONTRADICT, DUPLICATE, EXTEND, AGREE, or UNRELATED.\n"
+            + "/no_think")
+
+
+def ollama_classify(fact_a: str, atom_a: str, conf_a: str,
+                    fact_b: str, atom_b: str, conf_b: str, *, chat=None, duplicate: bool = False) -> str:
+    """Ask LLM to classify relationship. Returns AGREE/CONTRADICT/EXTEND/UNRELATED (ERROR when the call fails);
+    duplicate=True 用五類樣板（見 _classify_prompt），也可能回 DUPLICATE。
+    chat：換掉呼叫模型的那一步（形狀同 OllamaClient.chat(messages, system=, timeout=) → 回覆文字，失敗丟例外）；
+    不給＝本地 get_client()。遠端呼叫端（記憶伺服器的衝突偵測）可換掉模型那一步，傳它自己的大模型路由進來。"""
+    prompt = _classify_prompt(fact_a, atom_a, conf_a, fact_b, atom_b, conf_b, duplicate)
     try:
-        client = get_client()
-        text = client.chat(
+        if chat is None:
+            chat = get_client().chat
+        text = chat(
             [{"role": "user", "content": prompt}],
             system="You classify memory relationships. Reply with exactly one word.",
             timeout=30,
         )
-        return parse_label(text)
+        return parse_label(text, _LABELS_WITH_DUPLICATE if duplicate else _LABELS)
     except Exception as e:
         print(f"  [LLM error] {e}", file=sys.stderr)
         return "ERROR"
@@ -342,14 +456,59 @@ def scan_conflicts(
             print(f"Atom '{target_atom}' not found.", file=sys.stderr)
             return []
 
+    candidates, atom_metas = find_conflict_candidates(atoms)
+
+    if dry_run:
+        return candidates
+
+    # LLM classification
+    results = []
+    audit_entries = []
+
+    for i, cand in enumerate(candidates):
+        print(f"  [{i+1}/{len(candidates)}] {cand['atom_a']} vs {cand['atom_b']} "
+              f"(sim={cand['similarity']:.3f})...", file=sys.stderr)
+
+        label = judge_conflict(cand, atom_metas)
+        results.append(cand)
+
+        audit_entries.append({
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "action": "conflict_scan",
+            "atom_a": cand["atom_a"],
+            "atom_b": cand["atom_b"],
+            "similarity": round(cand["similarity"], 4),
+            "classification": label,
+        })
+
+    if audit_entries:
+        write_audit(audit_entries)
+
+    return results
+
+
+def atom_meta(layer: str, path: Path, name: str) -> Dict[str, Any]:
+    """唯讀：一張卡的 metadata（parse_atom_meta 加上 layer、atom_name），即 find_conflict_candidates 回的表裡的一項。"""
+    meta = parse_atom_meta(path)
+    meta["layer"] = layer
+    meta["atom_name"] = name
+    return meta
+
+
+def find_conflict_candidates(atoms: List[Tuple[str, Path, str]], search=None, top_k: int = 5, min_score: float = 0.60
+                             ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict]]:
+    """唯讀：atoms（discover_atoms 的結果）→ (候選對, 卡的 metadata 表 {"<layer>:<name>": meta})。不呼叫模型、不寫檔。
+    search：換掉向量查詢（形狀同 vector_search(query, top_k=, min_score=) → hits）；不給＝本機向量服務。
+    top_k、min_score：每句向量查詢要幾筆、候選相似度下限（上限固定 0.95，再高多半是同一句）。
+    scan_conflicts 與遠端呼叫端（記憶伺服器的衝突偵測）共用。"""
+    search = search or vector_search
+
     # Collect all facts with their metadata
     all_facts: List[Dict[str, Any]] = []
     atom_metas: Dict[str, Dict] = {}
 
     for layer, path, name in atoms:
-        meta = parse_atom_meta(path)
-        meta["layer"] = layer
-        meta["atom_name"] = name
+        meta = atom_meta(layer, path, name)
         atom_metas[f"{layer}:{name}"] = meta
 
         facts = extract_facts(path)
@@ -368,7 +527,7 @@ def scan_conflicts(
     checked_pairs = set()
 
     for fact_info in all_facts:
-        results = vector_search(fact_info["text"], top_k=5, min_score=0.60)
+        results = search(fact_info["text"], top_k=top_k, min_score=min_score)
         for r in results:
             r_atom = r.get("atom_name", "")
             r_layer = r.get("layer", "")
@@ -377,7 +536,7 @@ def scan_conflicts(
                 continue
             # Skip if score too high (likely same fact) or too low
             score = r.get("score", 0)
-            if score > 0.95 or score < 0.60:
+            if score > 0.95 or score < min_score:
                 continue
             # Deduplicate pair
             pair_key = tuple(sorted([
@@ -401,50 +560,30 @@ def scan_conflicts(
             })
 
     print(f"Found {len(candidates)} candidate pairs.", file=sys.stderr)
+    return candidates, atom_metas
 
-    if dry_run:
-        return candidates
 
-    # LLM classification
-    results = []
-    audit_entries = []
+def judge_conflict(cand: Dict[str, Any], atom_metas: Dict[str, Dict], chat=None, duplicate: bool = False) -> str:
+    """請模型判一個候選對，結果寫回 cand（classification；CONTRADICT 再加 arbitration、fast_refute）。回標籤。
+    不寫檔（audit 由 scan_conflicts 寫）；chat、duplicate 見 ollama_classify。scan_conflicts 與遠端呼叫端共用
+    （記憶伺服器的衝突偵測帶 duplicate=True：五類，多 DUPLICATE）。"""
+    label = ollama_classify(
+        cand["fact_a"], cand["atom_a"], cand["conf_a"],
+        cand["fact_b"], cand["atom_b"], cand["conf_b"], chat=chat, duplicate=duplicate,
+    )
+    cand["classification"] = label
 
-    for i, cand in enumerate(candidates):
-        print(f"  [{i+1}/{len(candidates)}] {cand['atom_a']} vs {cand['atom_b']} "
-              f"(sim={cand['similarity']:.3f})...", file=sys.stderr)
-
-        label = ollama_classify(
-            cand["fact_a"], cand["atom_a"], cand["conf_a"],
-            cand["fact_b"], cand["atom_b"], cand["conf_b"],
-        )
-        cand["classification"] = label
-
-        if label == "CONTRADICT":
-            meta_a = atom_metas.get(f"{cand['layer_a']}:{cand['atom_a']}", {})
-            meta_b = atom_metas.get(f"{cand['layer_b']}:{cand['atom_b']}", {})
-            arb = arbitrate(meta_a, meta_b)
-            cand["arbitration"] = arb
-            # 快速否證通道：新側實證 vs 舊側 [固]/[觀] → 置頂高優先裁決
-            fr_side = fast_refute_check(meta_a, meta_b)
-            cand["fast_refute"] = bool(fr_side)
-            if fr_side:
-                cand["fast_refute_side"] = fr_side
-
-        results.append(cand)
-
-        audit_entries.append({
-            "ts": datetime.now().isoformat(timespec="seconds"),
-            "action": "conflict_scan",
-            "atom_a": cand["atom_a"],
-            "atom_b": cand["atom_b"],
-            "similarity": round(cand["similarity"], 4),
-            "classification": label,
-        })
-
-    if audit_entries:
-        write_audit(audit_entries)
-
-    return results
+    if label == "CONTRADICT":
+        meta_a = atom_metas.get(f"{cand['layer_a']}:{cand['atom_a']}", {})
+        meta_b = atom_metas.get(f"{cand['layer_b']}:{cand['atom_b']}", {})
+        arb = arbitrate(meta_a, meta_b)
+        cand["arbitration"] = arb
+        # 快速否證通道：新側實證 vs 舊側 [固]/[觀] → 置頂高優先裁決
+        fr_side = fast_refute_check(meta_a, meta_b)
+        cand["fast_refute"] = bool(fr_side)
+        if fr_side:
+            cand["fast_refute_side"] = fr_side
+    return label
 
 
 # ─── Output Formatting ───────────────────────────────────────────────────────
@@ -720,11 +859,15 @@ def _apply_declaration(out: Dict[str, Any], top: List[Dict[str, Any]], declared:
 
 def run_write_check(content: str, project_cwd: Optional[str], scope: str,
                     threshold: float = WRITE_CHECK_THRESHOLD,
-                    subdir: Optional[str] = None, declared: Any = None, title: str = "") -> Dict[str, Any]:
+                    subdir: Optional[str] = None, declared: Any = None, title: str = "",
+                    layers: Optional[List[str]] = None, secret: bool = False) -> Dict[str, Any]:
     """Pre-write semantic conflict check (SPEC §7.1 write-time).
 
     Returns:
       {verdict, matches: [...], detector_model, skipped, skip_reason, warnings}
+      本機向量關著時：問記憶伺服器沒問到 → 另帶 similarity_kind=failed、similarity_unchecked＝原因一句；伺服器沒收其中幾層 →
+      similarity_kind=unindexed、similarity_unchecked＝那幾層（MCP 寫卡回覆各轉成一行「相似度檢查沒跑／沒跑完」）。
+    layers：本機向量關著時只在這幾層找鄰居（見 write_check_hits）；本機路照今天全庫比。
     Verdict ∈ {ok, need_declaration, contradict, duplicate}；守門總開關關時另有 extend_overlap。
     門檻與本地模型標籤只決定要不要問（規則 CONFLICT_DECLARED_BY_AI）：有候選（CONTRADICT、EXTEND≥threshold）就要 AI 帶 declared
     （atom_write 的 conflict 參數：[{of, verdict: conflict|not_conflict, why}]）把這次向量前幾名逐張宣告，見 _apply_declaration；
@@ -756,14 +899,30 @@ def run_write_check(content: str, project_cwd: Optional[str], scope: str,
         out["skipped"] = True
         out["skip_reason"] = "empty content"
         return out
+    if secret and _remote_proxy(project_cwd) is not None:   # secret 卡連內文都不送伺服器（呼叫端本來就不對 secret 跑衝突偵測，這是防線）
+        out["skipped"] = True
+        out["skip_reason"] = "secret card is never sent to the memory server"
+        out["similarity_kind"] = "secret"
+        out["similarity_unchecked"] = "secret card is not sent to the memory server"
+        return out
 
     try:
-        hits = vector_search(content, top_k=3, min_score=WRITE_CHECK_VECTOR_MIN)
+        hits, unindexed = write_check_hits(content, project_cwd, layers)
+    except RemoteSimilarUnavailable as e:
+        out["skipped"] = True
+        out["skip_reason"] = f"memory server similar search failed: {e}"
+        out["similarity_kind"] = "failed"
+        out["similarity_unchecked"] = str(e)
+        print(f"[conflict-detector] write-check skipped: {e}", file=sys.stderr)
+        return out
     except Exception as e:
         out["skipped"] = True
         out["skip_reason"] = f"vector_search failed: {e}"
         return out
 
+    if unindexed:   # 伺服器沒收其中幾層：那幾層沒比到，不當「沒衝突」
+        out["similarity_kind"] = "unindexed"
+        out["similarity_unchecked"] = ", ".join(unindexed)
     if not hits:
         return out
 
@@ -1105,6 +1264,11 @@ def main():
                              "(e.g. projects/X) — cross-partition matches warn instead of block")
     parser.add_argument("--since", type=str, default="last",
                         help="(pull-audit) ISO ts or 'last' (read .last_pull_audit_ts)")
+    parser.add_argument("--secret", action="store_true",
+                        help="(write-check) incoming card lands in secret/: never ask the memory server (local path unaffected)")
+    parser.add_argument("--layers", type=str, default=None,
+                        help="(write-check) comma-separated layer labels to compare against when the local vector is off "
+                             "and the memory server is asked (same layers as the write-gate dedup); the local path ignores it")
     args = parser.parse_args()
 
     # ─ write-check ─
@@ -1117,8 +1281,10 @@ def main():
         except json.JSONDecodeError as e:
             print(json.dumps({"error": f"--declared is not valid JSON: {e}"}))
             sys.exit(2)
+        layers = [s.strip() for s in (args.layers or "").split(",") if s.strip()] or None
         result = run_write_check(args.content, args.project_cwd, args.scope, args.threshold,
-                                 subdir=args.subdir, declared=declared, title=args.title)
+                                 subdir=args.subdir, declared=declared, title=args.title, layers=layers,
+                                 secret=bool(args.secret))
         print(json.dumps(result, ensure_ascii=False))
         return
 

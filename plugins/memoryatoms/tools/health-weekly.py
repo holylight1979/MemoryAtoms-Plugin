@@ -6,6 +6,7 @@
 檢查面（全部唯讀，不自動修）：
   1. memory-audit.py --json --global-only   → issues / duplicates（review 級）
   2. atom-health-check.py --report --json   → broken_refs（紅）/ stale / shadow（黃）
+     記憶根允許清單（lib/memory_layout）：根層＋各登記專案記憶根有清單外項目 → 紅
   3. sync-atom-index.py --check             → 索引一致性（紅）
   4. skill-index.py --check                 → skill 計數 drift（紅）
   5. vector 服務 GET /health                → 離線屬 INFO（服務隨 session 啟動）；
@@ -56,6 +57,7 @@ from lib.wg_platform import no_window_flags, no_window_kwargs, find_claude  # no
 from lib.sensitive_gate import is_secret_path, secret_value_found  # noqa: E402
 from lib.project_root import claude_data_dir, vector_service_port  # noqa: E402
 from lib.i18n import t  # noqa: E402
+from lib.memory_layout import LAYER_PROJECT, list_strays  # noqa: E402  記憶根允許清單（單一來源）
 CLAUDE_DIR = claude_data_dir()   # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude）：workflow、memory、Logs
 TOOLS = CODE_DIR / "tools"
 ALERT_SOURCE = "HealthCheck"   # 警告來源名（開場與完工提醒的去重鍵前半），與開場的 [Guardian:HealthCheck] 同名
@@ -206,6 +208,19 @@ def _registered_project_roots() -> list[Path]:
     except Exception as e:  # noqa: BLE001 — 找不到專案就只掃根層，原因寫 stderr
         print(f"[health-weekly] project list unavailable: {type(e).__name__}: {e}", file=sys.stderr)
         return []
+
+
+def _memory_root_strays_block(root_strays: list[str], project_roots: list[Path]) -> list[str]:
+    """記憶根允許清單（lib/memory_layout）：根層（atom-health-check 回的 memory_root_strays）與各登記專案的記憶根，
+    有清單外項目的一層一段「<記憶根>：<項目>」；全乾淨回 []。"""
+    parts = [f"{MEMORY.as_posix()}: {', '.join(root_strays)}"] if root_strays else []
+    for root in project_roots:
+        mem = root / ".claude" / "memory"
+        strays = list_strays(mem, LAYER_PROJECT)
+        if strays:
+            more = f" (+{len(strays) - 8})" if len(strays) > 8 else ""
+            parts.append(f"{mem.as_posix()}: {', '.join(strays[:8])}{more}")
+    return parts
 
 
 def _run_check(args: list[str], timeout: int = 120) -> tuple[bool, str]:
@@ -650,11 +665,17 @@ def collect() -> dict:
         for k in ("stale_atoms", "shadow_atoms", "missing_reverse_refs"):
             n = len(hc.get(k) or [])
             if n:
-                yellow.append(t("cli.health_weekly.key_count", key=k, count=n))
+                yellow.append(t("cli.health_weekly.key_count", name=k, count=n))
         # 2b. Depends：壞滅緣（路徑消失）、依賴比卡新、覆蓋率
         dy, di = _depends_block(hc, float(_load_config().get("depends_coverage_min", 0) or 0))
         yellow.extend(dy)
         info.extend(di)
+
+    # 2b'. 記憶根允許清單：根層與各登記專案的記憶根有清單外項目 → 紅（一項，逐層列）
+    strays = _memory_root_strays_block((hc or {}).get("memory_root_strays") or [], _registered_project_roots())
+    if strays:
+        add_red("memory_root_strays", t("cli.health_weekly.memory_root_strays", where=t("hook.wg_core.list_sep").join(strays)),
+                t("hook.phase_alerts.fix.memory_root_strays"))
 
     # 2c. 工具自測（config tool_selftests[]）：壞依賴／壞接線／壞哨兵都要在一週內浮出
     sr, si, selftests = _selftests_block(_load_config().get("tool_selftests") or [], CODE_DIR)

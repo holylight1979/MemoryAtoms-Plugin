@@ -18,6 +18,7 @@ if sys.stderr.encoding != 'utf-8':
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -43,6 +44,8 @@ from lib.atom_spec import (  # noqa: E402
 from lib.atom_locations import iter_atom_files_multi, atom_search_roots  # noqa: E402
 from lib.atom_io import write_raw  # noqa: E402  走 funnel：EOL-preserving + audit（杜絕 bypass 裸寫）
 from lib.atom_access import read_access  # noqa: E402  計數欄居 sidecar <atom>.access.json
+from lib.atom_spec import FILENAME_MAX_BYTES  # noqa: E402  檔名位元組上限（Linux 255）
+from lib.memory_layout import list_strays  # noqa: E402  記憶根允許清單（單一來源）
 
 CLAUDE_DIR = claude_data_dir()   # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude），和 hooks 同一支算法
 MEMORY_ROOT = CLAUDE_DIR / "memory"
@@ -312,12 +315,33 @@ def check_reverse_refs(atoms: dict[str, Path], aliases: dict[str, str] | None = 
     return []
 
 
+NAME_TOO_LONG_WARNINGS: list[str] = []   # 本輪因衍生檔名過長而跳過的卡（去重）；full_report 帶出、main 結尾印 stderr
+
+
+def read_access_or_none(path: Path):
+    """read_access，但衍生檔（<卡>.access.json）檔名超過 FILENAME_MAX_BYTES 在 Linux 會 ENAMETOOLONG：
+    該卡回 None 跳過並記警告，其餘卡照跑；其他 OSError 照拋。"""
+    try:
+        return read_access(path)
+    except OSError as e:
+        if e.errno != errno.ENAMETOOLONG:
+            raise
+        n = len(path.with_suffix(".access.json").name.encode("utf-8"))
+        msg = t("cli.atom_health_check.name_too_long", bytes=n, limit=FILENAME_MAX_BYTES, name=f"{path.stem}.access.json")
+        if msg not in NAME_TOO_LONG_WARNINGS:
+            NAME_TOO_LONG_WARNINGS.append(msg)
+        return None
+
+
 def stale_check(atoms: dict[str, Path], days: int = 60) -> list[dict]:
     """Find atoms with Last-used older than threshold."""
     cutoff = datetime.now() - timedelta(days=days)
     stale = []
     for name, path in sorted(atoms.items()):
-        last_used = read_access(path).get("last_used") or ""
+        acc = read_access_or_none(path)
+        if acc is None:
+            continue
+        last_used = acc.get("last_used") or ""
         if not last_used:
             continue
         try:
@@ -336,7 +360,7 @@ def stale_check(atoms: dict[str, Path], days: int = 60) -> list[dict]:
 
 
 def _depends_by_level(atoms: dict[str, Path]) -> dict[str, list[dict]]:
-    """每張卡的 path 型 Depends 分級（atom_spec.classify_depends_path；相對路徑以卡片所在層的根解析）：
+    """每張卡的 path／exists 型 Depends 分級（atom_spec.classify_depends_path；相對路徑以卡片所在層的根解析）：
     missing＝壞滅緣、foreign＝別台機器的絕對路徑（本機不可驗，只列資訊）。無 Depends 欄的 atom 一律靜默（向後相容）。"""
     out: dict[str, list[dict]] = {"missing": [], "foreign": []}
     for name, path in sorted(atoms.items()):
@@ -346,7 +370,7 @@ def _depends_by_level(atoms: dict[str, Path]) -> dict[str, list[dict]]:
             continue
         base = depends_base_for_file(path)
         for e in parse_depends(raw):
-            if e["type"] != "path" or not e["value"]:
+            if e["type"] not in ("path", "exists") or not e["value"]:
                 continue
             level, resolved = classify_depends_path(e["value"], base=base)
             if level in out:
@@ -357,7 +381,7 @@ def _depends_by_level(atoms: dict[str, Path]) -> dict[str, list[dict]]:
 def check_stale_deps(atoms: dict[str, Path]) -> list[dict]:
     """壞滅緣（validity conditions）檢查：path 型 Depends 指向本機該在卻不在的路徑。
 
-    只驗 path 型條目（自由文字型不可驗，僅展示）。warning 級：
+    只驗 path／exists 型條目（自由文字型不可驗，僅展示）。warning 級：
     知識失效是真值問題，非時間問題 — 依賴的路徑消失 = 該 atom 知識可能已壞滅。
     別台機器的絕對路徑（C:/Projects/…、C:/Users/<別人>/…）不算：本機驗不到，歸 check_foreign_deps。
     """
@@ -365,28 +389,43 @@ def check_stale_deps(atoms: dict[str, Path]) -> list[dict]:
 
 
 def check_foreign_deps(atoms: dict[str, Path]) -> list[dict]:
-    """path 型 Depends 是別台機器的絕對路徑（作者機寫進卡片、跨機共享後本機驗不到）：資訊級，不是壞滅緣。"""
+    """path／exists 型 Depends 是別台機器的絕對路徑（作者機寫進卡片、跨機共享後本機驗不到）：資訊級，不是壞滅緣。"""
     return _depends_by_level(atoms)["foreign"]
 
 
 _VERIFIED_FIELDS = ("Verified-at", "Last-verified", "驗證日期", "Created-at")
-_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}:\d{2}))?")
 
 
 def _atom_verified_date(fm: dict, path: Path) -> tuple[datetime, str]:
     """atom 的「最近驗證」日期：Verified-at → Last-verified → 驗證日期 → Created-at（取欄位裡第一個 YYYY-MM-DD），
-    都沒有退檔案 mtime。回 (日期, 來源欄名)。"""
+    都沒有退檔案 mtime。回 (日期, 來源欄名)。
+    欄位帶時間（`YYYY-MM-DD HH:MM:SS`，蓋章寫入端的本機時間）→ 回帶時間的 datetime，來源欄名加 `@time`；
+    時間解析失敗退回只有日期。"""
     for key in _VERIFIED_FIELDS:
         m = _DATE_RE.search(str(fm.get(key, "") or ""))
-        if m:
-            try:
-                return datetime.strptime(m.group(1), "%Y-%m-%d"), key
-            except ValueError:
-                continue
+        if not m:
+            continue
+        parsed = _parse_verified_match(m)
+        if parsed is not None:
+            return parsed[0], key + parsed[1]
     try:
         return datetime.fromtimestamp(path.stat().st_mtime), "mtime"
     except OSError:
         return datetime.now(), "now"
+
+
+def _parse_verified_match(m: "re.Match") -> tuple[datetime, str] | None:
+    """日期（可帶時間）的 regex 命中 → (datetime, 來源欄名後綴)：帶時間且解得開 → "@time"；只有日期 → ""；都解不開 → None。"""
+    if m.group(2):
+        try:
+            return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S"), "@time"
+        except ValueError:
+            pass
+    try:
+        return datetime.strptime(m.group(1), "%Y-%m-%d"), ""
+    except ValueError:
+        return None
 
 
 # ─── 依賴「最後一次真的改動」：版控優先，本機有未提交修改或沒進版控才看 mtime ─────────────────────
@@ -635,7 +674,7 @@ class _ChangeClock:
 
 
 def check_depends_mtime(atoms: dict[str, Path]) -> list[dict]:
-    """壞滅緣第二型：path 型 Depends 指向的檔在 atom 最近驗證之後改過 → 這張卡可能過期（依賴改了、卡沒重驗）。
+    """壞滅緣第二型：path 型 Depends（exists 型只驗存在、不進這裡）指向的檔在 atom 最近驗證之後改過 → 這張卡可能過期（依賴改了、卡沒重驗）。
     依賴的改動時刻見 _ChangeClock（版控乾淨看最後變更、本機有未提交修改或沒進版控看 mtime）。改動日晚於驗證日 → 報；
     同一天 → 比卡片驗證日當天起第一次進版（或本機修改）的版號／時間，依賴較晚才報，分不出也報並寫原因。
     只看存在的路徑（不存在的歸 check_stale_deps）；無 Depends 靜默。"""
@@ -662,7 +701,10 @@ def check_depends_mtime(atoms: dict[str, Path]) -> list[dict]:
             continue
         same_day = ""
         if changed.at.date() == verified.date():
-            anchor, why = clock.card_anchor(path, verified.date())
+            if src.endswith("@time"):
+                anchor, why = _Moment(at=verified, source="verified-at"), ""
+            else:
+                anchor, why = clock.card_anchor(path, verified.date())
             if anchor is not None and not changed.later_than(anchor):
                 continue
             same_day = t("cli.atom_health_check.same_day_later", source=anchor.source) if anchor else t("cli.atom_health_check.same_day_unknown", why=why)
@@ -686,7 +728,7 @@ def depends_coverage(atoms: dict[str, Path]) -> dict:
     with_dep = 0
     for _name, path in atoms.items():
         raw = parse_frontmatter(path).get("Depends", "")
-        if raw and any(e["type"] == "path" and e["value"] for e in parse_depends(raw)):
+        if raw and any(e["type"] in ("path", "exists") and e["value"] for e in parse_depends(raw)):
             with_dep += 1
     return {"with_depends": with_dep, "total": total, "ratio": round(with_dep / total, 4) if total else 0.0}
 
@@ -829,11 +871,15 @@ def full_report(atoms: dict[str, Path], aliases: dict[str, str] | None = None,
         "depends_coverage": depends_coverage(atoms),
         "shadow_atoms": shadow_atoms or [],
         "mojibake_names": [str(p) for p in (mojibake or [])],
+        "memory_root_strays": list_strays(MEMORY_ROOT),   # 記憶根下不在允許清單的項目（紅，計入 issues）
+        "warnings": NAME_TOO_LONG_WARNINGS,               # 檔名過長而跳過的卡（不算 issues、不改結束碼）
     }
 
     for name, path in sorted(atoms.items()):
         fm = parse_frontmatter(path)
-        acc = read_access(path)  # 計數欄居 sidecar <atom>.access.json
+        acc = read_access_or_none(path)  # 計數欄居 sidecar <atom>.access.json
+        if acc is None:
+            continue   # 檔名過長：跳過並已記警告
         related = parse_related(fm)
         # atom 可居 memory/ 樹外（舊址 _AIDocs/Failures/、相容期的舊本地根 _AIDocs/_atoms/；本地根 memory/_local/ 在樹內）→ 退相對資料根計算
         try:
@@ -913,6 +959,8 @@ def print_text_report(report: dict):
     """Pretty-print the report."""
     print(f"=== Atom Health Report ({report['generated'][:10]}) ===")
     print(f"Total atoms: {report['total_atoms']}\n")
+    for w in report.get("warnings") or []:
+        print(f"⚠️ {w}")
 
     # Per-atom status
     print("── Atom Status ──")
@@ -974,6 +1022,14 @@ def print_text_report(report: dict):
     else:
         print(t("cli.atom_health_check.mojibake_none") + "\n")
 
+    # 記憶根下不在允許清單的項目（紅）
+    if report.get("memory_root_strays"):
+        print(t("cli.atom_health_check.root_strays_header", root=MEMORY_ROOT.as_posix()))
+        for name in report["memory_root_strays"]:
+            print(f"  ❌ {name}")
+        print("  " + t("hook.phase_alerts.fix.memory_root_strays"))
+        print()
+
     # Shadow atoms (warning level — does NOT count toward issues_count)
     if report.get("shadow_atoms"):
         print("── Shadow Atoms (vs _AIDocs) ──")
@@ -991,6 +1047,7 @@ def print_text_report(report: dict):
         + len(report["missing_reverse_refs"])
         + len(report["stale_atoms"])
         + len(report.get("stale_deps", []))
+        + len(report.get("memory_root_strays", []))
         + sum(1 for a in report["atoms"] if a["issues"])
     )
     if issues_count == 0:
@@ -1185,3 +1242,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    for _w in NAME_TOO_LONG_WARNINGS:
+        print(f"[atom-health-check] warning: {_w}", file=sys.stderr)

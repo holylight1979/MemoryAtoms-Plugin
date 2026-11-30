@@ -17,10 +17,14 @@ V5 改讀 `_atom_index.json`，append 走 `lib.atom_index_json.upsert_atom`。
   --sync-depends         frontmatter 有 `- Depends:` 行的 atom，把條目寫進索引 depends（frontmatter 為真相；
                          沒有該行的存量不碰、--check 也不對它們報漂移）
   --check                同 default，僅報 exit code（PreCommit 用，輸出最小化）
+  --plan-json            唯讀：印漂移報告＋link_drift（索引的 related／aka／entry 和卡片不同，--add-from-frontmatter 會對齊的那些），
+                         不寫任何檔、exit 0；給外部排程把結果組成照做項。不能和會寫檔的旗標同用
   各模式的漂移報告都含 mirror_stale：`_ATOM_INDEX.md` 在、內容卻和 JSON 重產的不同（合併驅動拆壞的列、上次沒換成）；
   --add-from-frontmatter 或 --rebuild 會重產它
   --split-personal       私人卡登記搬出共用索引：磁碟上有、索引缺的私人卡先從 frontmatter 補，再整份重寫一次讓 save 分流
                          （SessionStart 看到 personal_split_pending 會自動跑）
+
+結束碼：0＝無漂移；1＝有漂移；2＝參數錯；3＝未預期例外（traceback 印 stderr；寫入失敗、權限錯等，呼叫端不可當成「仍有漂移」）
 
 範圍判定（哪些檔算 atom）：
   - 路徑在 memory/ 下且為 .md
@@ -34,6 +38,7 @@ import argparse
 import json
 import re
 import sys
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -48,6 +53,7 @@ from lib.atom_index_json import (  # noqa: E402
     atom_index_md_stale,
     dedup_triggers,
     delete_atom,
+    index_lock,
     load_atom_index_json,
     save_index_with_mirror,
     upsert_atom,
@@ -294,6 +300,26 @@ def detect_drift(atoms_by_path: Dict[str, AtomFile],
     return rep
 
 
+def _links_match(row: IndexRow, atom: AtomFile) -> bool:
+    """索引條目的連結欄（related／aka／entry）和卡片一致。--add-from-frontmatter 只對不一致的條目重寫，--plan-json 照同一條報。"""
+    return row.related == atom.related and row.aka == atom.aka and row.entry == atom.entry
+
+
+def link_drift(atoms_by_path: Dict[str, AtomFile], index_rows: List[IndexRow]) -> List[Dict]:
+    """已登記的卡，索引連結欄和卡片不同 → [{atom, path, 各欄兩邊的值}]。唯讀；--add-from-frontmatter 會把索引對齊卡片。
+    索引的 related 是連結圖的唯一來源（反向連結在注入端反轉），所以這裡不同＝對方那張卡注入時缺反向連結。"""
+    out: List[Dict] = []
+    for row in index_rows:
+        atom = atoms_by_path.get(row.path)
+        if atom is None or _links_match(row, atom):
+            continue
+        out.append({"atom": row.name, "path": row.path,
+                    "frontmatter_related": atom.related, "index_related": row.related,
+                    "frontmatter_aka": atom.aka, "index_aka": row.aka,
+                    "frontmatter_entry": atom.entry, "index_entry": row.entry})
+    return out
+
+
 def mirror_drift(memory_dir: Path) -> List[str]:
     """鏡像 `_ATOM_INDEX.md` 在、內容卻和 JSON 重產的不同 → [檔名]；缺檔不算（開場會補產）。
     合併驅動只看得到鏡像自己的三份，被拆壞的列不會反映在 JSON；只比卡片和 JSON，壞列會跟著合併提交進去。"""
@@ -305,6 +331,14 @@ def mirror_drift(memory_dir: Path) -> List[str]:
 def sync_depends_from_frontmatter(atoms_by_path: Dict[str, AtomFile],
                                   index_rows: List[IndexRow],
                                   memory_dir: Path) -> List[str]:
+    """--sync-depends（細節見 _sync_depends_locked）；整段包在索引寫鎖內。"""
+    with index_lock(memory_dir):   # 可重入：內部 upsert_atom 的鎖照舊
+        return _sync_depends_locked(atoms_by_path, index_rows, memory_dir)
+
+
+def _sync_depends_locked(atoms_by_path: Dict[str, AtomFile],
+                         index_rows: List[IndexRow],
+                         memory_dir: Path) -> List[str]:
     """--sync-depends：frontmatter 有 Depends 行的 atom，把清單寫進索引 depends（走 upsert_atom，[] 也會清空索引殘值）；
     沒有行的存量不碰。回改到的 atom 名。"""
     changed: List[str] = []
@@ -350,35 +384,36 @@ def add_to_index_from_frontmatter(atoms_by_path: Dict[str, AtomFile],
     索引檔在卻讀不到（被別的行程鎖著）就停手不寫：拿空索引寫回會把一份好好的索引抹掉；內容壞掉（衝突標記）照舊
     從 frontmatter 重生（多機合併三檔全壞的最後手段）。上次 md 鏡像沒換成時，這裡重生它。
     """
-    data = load_atom_index_json(memory_dir, strict=True)
-    by_path = {r.path: r for r in index_rows}
-    added: List[str] = []
-    changed = False
-    for rel_path, atom in atoms_by_path.items():
-        row = by_path.get(rel_path)
-        if row is not None:
-            if row.related == atom.related and row.aka == atom.aka and row.entry == atom.entry:
+    with index_lock(memory_dir):   # 讀→改→存同一把鎖
+        data = load_atom_index_json(memory_dir, strict=True)
+        by_path = {r.path: r for r in index_rows}
+        added: List[str] = []
+        changed = False
+        for rel_path, atom in atoms_by_path.items():
+            row = by_path.get(rel_path)
+            if row is not None:
+                if _links_match(row, atom):
+                    continue
+                changed |= apply_upsert(data, name=atom.name, path=rel_path,
+                                        triggers=row.triggers, scope=row.scope,
+                                        related=atom.related, aka=atom.aka, entry=atom.entry)
                 continue
-            changed |= apply_upsert(data, name=atom.name, path=rel_path,
-                                    triggers=row.triggers, scope=row.scope,
-                                    related=atom.related, aka=atom.aka, entry=atom.entry)
-            continue
-        ok = apply_upsert(
-            data,
-            name=atom.name,
-            path=rel_path,
-            triggers=atom.triggers,
-            scope=atom.scope,
-            depends=atom.depends,   # None＝frontmatter 無行＝不登；有行就連 depends 一起進索引
-            related=atom.related,
-            aka=atom.aka,
-            entry=atom.entry,
-        )
-        if ok:
-            changed = True
-            added.append(atom.name)
-    if changed or atom_index_md_stale(memory_dir, data):
-        save_index_with_mirror(memory_dir, data)
+            ok = apply_upsert(
+                data,
+                name=atom.name,
+                path=rel_path,
+                triggers=atom.triggers,
+                scope=atom.scope,
+                depends=atom.depends,   # None＝frontmatter 無行＝不登；有行就連 depends 一起進索引
+                related=atom.related,
+                aka=atom.aka,
+                entry=atom.entry,
+            )
+            if ok:
+                changed = True
+                added.append(atom.name)
+        if changed or atom_index_md_stale(memory_dir, data):
+            save_index_with_mirror(memory_dir, data)
     return added
 
 
@@ -421,63 +456,71 @@ def rebuild_index(memory_dir: Path, claude_root: Path,
     沒有行＝卡片沒表態，舊索引的值留著（AtomFile.depends 的 None 是「沒講」，不是「清空」）。回傳各段筆數。
     """
     layer = "global" if memory_dir.resolve() == MEMORY_DIR.resolve() else "shared"
-    prev_index = load_atom_index_json(memory_dir)
-    prev_list = prev_index.get("atoms", [])
-    prev = {a.get("name"): a for a in prev_list}
-    covered = scanned_root_prefixes(memory_dir, claude_root)
+    with index_lock(memory_dir):   # 讀舊索引→重生→存同一把鎖
+        prev_index = load_atom_index_json(memory_dir)
+        prev_list = prev_index.get("atoms", [])
+        prev = {a.get("name"): a for a in prev_list}
+        covered = scanned_root_prefixes(memory_dir, claude_root)
 
-    def droppable(rel_path: str) -> bool:
-        """只有「在本趟掃描根之下、而檔案真的不存在」才算懸空可刪。
+        def droppable(rel_path: str) -> bool:
+            """只有「在本趟掃描根之下、而檔案真的不存在」才算懸空可刪。
 
-        掃描器另有排除規則（_reference/_staging/templates…），那些目錄裡的既有條目
-        掃不到卻檔案還在——那是排除規則與索引的分歧，不該由重建工具靜默裁決成刪除。
-        """
-        rel_path = (rel_path or "").replace("\\", "/")
-        if not rel_path:
-            return False
-        inside = any(rel_path == c or rel_path.startswith(c + "/") for c in covered)
-        return inside and not (claude_root / rel_path).exists()
+            掃描器另有排除規則（_reference/_staging/templates…），那些目錄裡的既有條目
+            掃不到卻檔案還在——那是排除規則與索引的分歧，不該由重建工具靜默裁決成刪除。
+            """
+            rel_path = (rel_path or "").replace("\\", "/")
+            if not rel_path:
+                return False
+            inside = any(rel_path == c or rel_path.startswith(c + "/") for c in covered)
+            return inside and not (claude_root / rel_path).exists()
 
-    scanned_names = {af.name for af in atoms_by_path.values()}
-    kept = [a for a in prev_list
-            if a.get("name") not in scanned_names and not droppable(a.get("path", ""))]
-    atoms: List[Dict] = list(kept)
-    for rel_path, af in atoms_by_path.items():
-        old_entry = prev.get(af.name) or {}
-        entry: Dict = {
-            "name": af.name,
-            "path": rel_path,
-            "triggers": dedup_triggers(af.triggers),
-            "scope": old_entry.get("scope") or scope_from_index_path(rel_path, layer),
-        }
-        depends = af.depends if af.depends is not None else old_entry.get("depends")
-        if depends:
-            entry["depends"] = list(depends)
-        if af.related:
-            entry["related"] = list(dict.fromkeys(af.related))
-        if af.aka:
-            entry["aka"] = list(dict.fromkeys(af.aka))
-        if af.entry:
-            entry["entry"] = list(dict.fromkeys(af.entry))
-        if old_entry.get("last_used"):
-            entry["last_used"] = old_entry["last_used"]
-        atoms.append(entry)
-    # 既有條目維持舊索引的順序，新條目接在尾端（新條目之間以 path 排序求可重現）。
-    # 索引是入版控的檔：重排會讓整檔變成一次重寫（實測 8000 行 diff 有 57% 純粹是位移），
-    # 人看不出真正改了什麼，三檔合併驅動也失去「同區塊各多一列」這個前提。
-    order = {a.get("name"): i for i, a in enumerate(prev_list)}
-    tail = len(order)
-    atoms.sort(key=lambda a: (order.get(a.get("name"), tail), a.get("path", "")))
-    # 重生只負責 version 與 atoms。其餘頂層鍵是別的工具寫的狀態（classify-project-scope
-    # 的 layout="scope-v2" 判「這個專案的記憶已整理過」），這裡不認得、也不該吃掉——原樣帶過去。
-    carried = {k: v for k, v in prev_index.items() if k not in ("version", "atoms")}
-    save_index_with_mirror(
-        memory_dir, {"version": SCHEMA_VERSION, "atoms": atoms, **carried})
+        scanned_names = {af.name for af in atoms_by_path.values()}
+        kept = [a for a in prev_list
+                if a.get("name") not in scanned_names and not droppable(a.get("path", ""))]
+        atoms: List[Dict] = list(kept)
+        for rel_path, af in atoms_by_path.items():
+            old_entry = prev.get(af.name) or {}
+            entry: Dict = {
+                "name": af.name,
+                "path": rel_path,
+                "triggers": dedup_triggers(af.triggers),
+                "scope": old_entry.get("scope") or scope_from_index_path(rel_path, layer),
+            }
+            depends = af.depends if af.depends is not None else old_entry.get("depends")
+            if depends:
+                entry["depends"] = list(depends)
+            if af.related:
+                entry["related"] = list(dict.fromkeys(af.related))
+            if af.aka:
+                entry["aka"] = list(dict.fromkeys(af.aka))
+            if af.entry:
+                entry["entry"] = list(dict.fromkeys(af.entry))
+            if old_entry.get("last_used"):
+                entry["last_used"] = old_entry["last_used"]
+            atoms.append(entry)
+        # 既有條目維持舊索引的順序，新條目接在尾端（新條目之間以 path 排序求可重現）。
+        # 索引是入版控的檔：重排會讓整檔變成一次重寫（實測 8000 行 diff 有 57% 純粹是位移），
+        # 人看不出真正改了什麼，三檔合併驅動也失去「同區塊各多一列」這個前提。
+        order = {a.get("name"): i for i, a in enumerate(prev_list)}
+        tail = len(order)
+        atoms.sort(key=lambda a: (order.get(a.get("name"), tail), a.get("path", "")))
+        # 重生只負責 version 與 atoms。其餘頂層鍵是別的工具寫的狀態（classify-project-scope
+        # 的 layout="scope-v2" 判「這個專案的記憶已整理過」），這裡不認得、也不該吃掉——原樣帶過去。
+        carried = {k: v for k, v in prev_index.items() if k not in ("version", "atoms")}
+        save_index_with_mirror(
+            memory_dir, {"version": SCHEMA_VERSION, "atoms": atoms, **carried})
     return {"scanned": len(atoms_by_path), "kept_outside_scan": len(kept), "total": len(atoms)}
 
 
 def fix_index_scope_from_path(memory_dir: Path, claude_root: Path,
                               index_rows: List[IndexRow]) -> Dict[str, List[str]]:
+    """索引 scope 以 path 為準回寫（細節見 _fix_index_scope_from_path_locked）；整段包在索引寫鎖內。"""
+    with index_lock(memory_dir):   # 可重入：內部 upsert_atom／delete_atom 的鎖照舊
+        return _fix_index_scope_from_path_locked(memory_dir, claude_root, index_rows)
+
+
+def _fix_index_scope_from_path_locked(memory_dir: Path, claude_root: Path,
+                                   index_rows: List[IndexRow]) -> Dict[str, List[str]]:
     """索引 scope 以 path 為準回寫（讀取端同一套 scope_from_index_path），並清懸空條目。
 
     - 條目 path 指向不存在的檔 → delete_atom（懸空）
@@ -528,7 +571,19 @@ def fix_index_scope_from_path(memory_dir: Path, claude_root: Path,
     return out
 
 
+EXIT_CRASH = 3   # 未預期例外：和 0（無漂移）／1（有漂移）分開，呼叫端才不會把寫入失敗當成「本層仍有漂移」
+
+
 def main() -> int:
+    try:
+        return _main()
+    except Exception:   # SystemExit（參數錯 rc 2）與 KeyboardInterrupt 不是 Exception，照原樣往外
+        traceback.print_exc()
+        print(f"sync-atom-index: unexpected error, exit {EXIT_CRASH}", file=sys.stderr)
+        return EXIT_CRASH
+
+
+def _main() -> int:
     parser = argparse.ArgumentParser(description="V5 atom index sync (JSON SoT).")
     parser.add_argument("--fix", action="store_true",
                         help="overwrite frontmatter Trigger from _atom_index.json")
@@ -544,13 +599,22 @@ def main() -> int:
                         help="move personal card rows out of the shared index into memory/personal/_personal_index.json")
     parser.add_argument("--check", action="store_true",
                         help="quiet drift check (exit 1 if drift, for PreCommit)")
+    parser.add_argument("--plan-json", action="store_true",
+                        help="read-only: print drift report plus link_drift as JSON, write nothing, exit 0")
     parser.add_argument("--memory-dir", type=Path, default=MEMORY_DIR)
     parser.add_argument("--all-projects", action="store_true",
                         help="apply to every registered project memory dir (hooks/wg_core.discover_all_project_memory_dirs) instead of --memory-dir; exit 1 if any drift")
     args = parser.parse_args()
+    writers = [args.fix, args.add_from_frontmatter, args.fix_scope_from_path, args.sync_depends,
+               args.rebuild, args.split_personal]
+    if args.plan_json and (any(writers) or args.all_projects):
+        parser.error("--plan-json is read-only; it cannot be combined with flags that write or with --all-projects")
 
     if args.all_projects:
         return _run_all_projects(args)
+    if not args.memory_dir.is_dir():   # 單一目錄模式：指到不存在／不是目錄是參數錯（2），不是「無漂移」（0）
+        print(f"sync-atom-index: --memory-dir 指向的目錄不存在或不是目錄：{args.memory_dir}", file=sys.stderr)
+        return 2
     return _run_one(args.memory_dir, args)
 
 
@@ -582,10 +646,19 @@ def _run_all_projects(args) -> int:
 
 def _run_one(memory_dir: Path, args, *, quiet: bool = False,
              collector: Optional[List[Dict]] = None, slug: str = "") -> int:
+    # 先轉絕對：根層走多根列檔（iter_atom_files_multi）回的是絕對路徑，相對的 --memory-dir memory 會讓 parent 變成「.」比不上
+    memory_dir = memory_dir.resolve()
     claude_root = memory_dir.parent
 
     atoms_by_path = scan_atom_files(memory_dir, claude_root)
     index_rows = load_index_rows(memory_dir)
+
+    if getattr(args, "plan_json", False):   # 唯讀出口：只算、不寫
+        rep = detect_drift(atoms_by_path, index_rows, claude_root)
+        rep.mirror_stale = mirror_drift(memory_dir)
+        print(json.dumps({"memory_dir": str(memory_dir), "drift": rep.to_dict(),
+                          "link_drift": link_drift(atoms_by_path, index_rows)}, ensure_ascii=False, indent=2))
+        return 0
 
     actions_taken: List[str] = []
 
@@ -596,8 +669,9 @@ def _run_one(memory_dir: Path, args, *, quiet: bool = False,
 
     if getattr(args, "split_personal", False):
         personal = {rel: atom for rel, atom in atoms_by_path.items() if rel.startswith(PERSONAL_ROW_PREFIX)}
-        added = add_to_index_from_frontmatter(personal, index_rows, memory_dir)
-        save_index_with_mirror(memory_dir, load_atom_index_json(memory_dir, strict=True))
+        with index_lock(memory_dir):
+            added = add_to_index_from_frontmatter(personal, index_rows, memory_dir)
+            save_index_with_mirror(memory_dir, load_atom_index_json(memory_dir, strict=True))
         actions_taken.append(f"personal rows split out of shared index, re-added from disk: {added}")
         index_rows = load_index_rows(memory_dir)
 
@@ -608,7 +682,9 @@ def _run_one(memory_dir: Path, args, *, quiet: bool = False,
             index_rows = load_index_rows(memory_dir)
 
     if args.fix_scope_from_path:
-        res = fix_index_scope_from_path(memory_dir, claude_root, index_rows)
+        with index_lock(memory_dir):   # 讀索引與修正同一把鎖
+            index_rows = load_index_rows(memory_dir)
+            res = fix_index_scope_from_path(memory_dir, claude_root, index_rows)
         if res["dangling_removed"] or res["scope_fixed"]:
             actions_taken.append(f"scope-from-path: {res}")
             index_rows = load_index_rows(memory_dir)
@@ -621,7 +697,9 @@ def _run_one(memory_dir: Path, args, *, quiet: bool = False,
             atoms_by_path = scan_atom_files(memory_dir, claude_root)
 
     if getattr(args, "sync_depends", False):
-        changed = sync_depends_from_frontmatter(atoms_by_path, index_rows, memory_dir)
+        with index_lock(memory_dir):   # 讀索引與同步同一把鎖
+            index_rows = load_index_rows(memory_dir)
+            changed = sync_depends_from_frontmatter(atoms_by_path, index_rows, memory_dir)
         if changed:
             actions_taken.append(f"index depends synced from frontmatter: {changed}")
             index_rows = load_index_rows(memory_dir)

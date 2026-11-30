@@ -29,7 +29,7 @@ The decision does not depend on how many files or lines changed. [evidence] The 
 
 ## 2. Flow (do not enter the next step until the previous one passes)
 
-Script: `python ${CLAUDE_SKILL_DIR}/scripts/codex-run.py` (subcommands `new` and `run`; `--help` lists all parameters). Put temporary files in the session scratchpad.
+Script: `python ${CLAUDE_SKILL_DIR}/scripts/codex-run.py` (subcommands `new` and `run`; `--help` lists all parameters). Small sync packs and logs may stay in the session scratchpad; worktrees and repo copies go under `%SystemDrive%\ClaudeWork\codex\<id>\` (macOS/Linux `/tmp/ClaudeWork/codex/<id>/`) and are deleted after use.
 
 ### Step 1: Write your own answer first
 - Review mode: the conclusion CC intends to give the user, or the explanation of this design/change, is section 7.
@@ -50,10 +50,10 @@ Script: `python ${CLAUDE_SKILL_DIR}/scripts/codex-run.py` (subcommands `new` and
 
 ### Step 4: Run
 - Review: `codex-run.py run --mode review --prompt-file <prompt.md> --cwd <repo> --out-dir <scratchpad>/<topic> [--guard <other repos it may read>]`
-- Build: create the dedicated worktree and branch first, then `codex-run.py run --mode build --prompt-file <prompt.md> --cwd <worktree> --out-dir <...> --guard <live repo>`
+- Build: create the dedicated worktree and branch first under `%SystemDrive%\ClaudeWork\codex\<id>\` (delete when done), then `codex-run.py run --mode build --prompt-file <prompt.md> --cwd <worktree> --out-dir <...> --guard <live repo>`
 - The script fixes the sandbox by mode (review read-only, build workspace-write). Without it Codex follows the `danger-full-access` default in `~/.codex/config.toml` and can write to live. [evidence] confirmed by reading the config.
 - The script records git/svn status of the guard before and after the run and exits 1 on any change. [evidence] This guard is what caught a read-only sandbox that failed to start.
-- If the read-only sandbox cannot start: note the original error, copy the repo into the scratchpad with `git archive` (svn: `svn export`) or a plain copy, and rerun once with `--sandbox workspace-write --cwd <copy> --guard <original repo>`. Do not use `danger-full-access`. [inference]
+- If the read-only sandbox cannot start: note the original error, make a copy at `%SystemDrive%\ClaudeWork\codex\<id>\` (delete after use) with `git worktree add --detach <that path> HEAD` for git projects (only svn projects use `svn export` to the same place, since svn has no worktree), and rerun once with `--sandbox workspace-write --cwd <copy> --guard <original repo>`. Do not use `danger-full-access`. [inference]
 - Not tested: whether pytest has a writable temp dir inside the workspace-write sandbox; under the read-only sandbox pytest aborted entirely. [evidence]
 - Done when: last line is `CODEX_RUN DONE … ok=1 guard_changed=0`; raw output is in `<out-dir>/codex-output.md`, Codex's own execution log in `codex-stderr.txt`.
 

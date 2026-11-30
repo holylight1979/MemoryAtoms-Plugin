@@ -13,6 +13,29 @@ const { getCurrentUser, dedupLayersFor, orgMemoryRoot } = require("./realm");
 // SYNC: lib/atom_index_json.py TRIGGER_MAX_LEN — 超長 trigger 在寫入當下即拒，
 // 不留給後續 validate_index / atom_move 才爆（exit 2）。
 const TRIGGER_MAX_LEN = 30;
+// 第一人稱偏好字樣：新建卡沒帶 scope 命中就不默認 shared（全專案的人都會被注入），要 AI 明說給誰看。
+// 只看 title 與 knowledge；判斷仍交 AI（帶了 scope 就照寫）。只收明講偏好的說法，「我的」「my」這類泛用詞不收（誤擋太多）。
+const PERSONAL_PREF_RE = /我習慣|我偏好|我喜歡|我不喜歡|請你以後|\bI prefer\b|\bI (?:don't |do not )?like\b|\bfrom now on\b|\bmy preference\b/gi;
+
+/** dir 在 ~/.claude 或程式碼樹底下（含本身）；Windows 不分大小寫。 */
+function inCoreTree(dir) {
+  const norm = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const d = norm(dir);
+  return [CLAUDE_DIR, CODE_DIR].some((root) => {
+    const rel = path.relative(norm(root), d);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  });
+}
+
+/** title／knowledge 命中的第一人稱偏好字樣（去重保序，最多 5 個）。 */
+function personalPrefHits(title, knowledge) {
+  const text = [title, ...(Array.isArray(knowledge) ? knowledge : [knowledge])].map((x) => String(x || "")).join("\n");
+  const hits = [];
+  for (const m of text.matchAll(PERSONAL_PREF_RE)) {
+    if (!hits.includes(m[0])) hits.push(m[0]);
+  }
+  return hits.slice(0, 5);
+}
 const { parseAtomMeta, readAtomAccess, spawnAtomAccess, usefulnessStats } = require("./atom-access");
 const {
   execConflictDetector, appendMergeHistory, buildConflictReport, execWriteGate,
@@ -83,7 +106,19 @@ function gateLines(g) {
   const d = g.dedupe_declared;
   if (d) lines.push(`dedupe_declared: ${d.verdict} of=${d.of}` + (typeof d.score === "number" ? ` score=${d.score}` : ""));
   if (g.dedupe_note) lines.push(g.dedupe_note);
+  // 查重沒跑完（py similarity_kind：failed 問記憶伺服器沒問到、secret 卡不送伺服器、unindexed 伺服器沒收某層）：一定講出來
+  if (g.similarity_unchecked) {
+    lines.push(similarityLine(g, t("mcp.atom_tools.dedup_unchecked", { reason: g.similarity_unchecked })));
+  }
   return lines.join("\n");
+}
+
+// 查重／衝突偵測沒跑完的那一行：種類由 py 判（memory-write-gate SIMILARITY_*、memory-conflict-detector）；
+// secret、unindexed 查重與衝突偵測同一句，其餘（failed）用呼叫端組好的那一句。鍵都寫字面（語言表對帳數得到）
+function similarityLine(r, failedLine) {
+  if (r.similarity_kind === "secret") return t("mcp.atom_tools.similarity_secret", { reason: r.similarity_unchecked });
+  if (r.similarity_kind === "unindexed") return t("mcp.atom_tools.similarity_unindexed", { reason: r.similarity_unchecked });
+  return failedLine;
 }
 
 /** 閘回 skip 的拒寫訊息：py reason 原句 + 欄位 echo。 */
@@ -109,10 +144,76 @@ function splitListString(value) {
   return value.split(/,|、|\n/).map(trimmedNonEmpty).filter(Boolean);
 }
 
-async function toolAtomWrite(id, args) {
+// py write_index 的 extra.index_lock（索引寫鎖逾時／拿不到，照寫了：可能被持鎖者蓋掉）→ 回覆一行；正常回空字串
+function indexLockLine(extra) {
+  const status = extra && extra.index_lock;
+  return status ? t("mcp.atom_tools.index_lock_timeout", { status }) : "";
+}
+
+// 一次呼叫最多寫幾張卡（items 批次）；超過整批拒、一張都不寫
+const BATCH_MAX = 20;
+
+/** items 批次：每張逐一串行走單張流程（同一個 toolAtomWrite、同樣的閘），一張失敗不中斷其餘。
+ *  回覆＝每張一段（序號、title、結果、單張原本的回覆）＋最後每張各一行 receipt（與單張同格式），
+ *  PostToolUse 逐行記帳、收割核對照舊對得上。全部沒寫成才標 isError（有一張寫成就要讓 hook 收收據）。 */
+async function toolAtomWriteBatch(id, args) {
+  const { items } = args;
+  const extra = Object.keys(args).filter((k) => k !== "items");
+  if (extra.length) {
+    return sendToolResult(id, t("mcp.atom_tools.batch_mixed", { keys: extra.join(", ") }), true);
+  }
+  if (!Array.isArray(items) || !items.length) {
+    return sendToolResult(id, t("mcp.atom_tools.batch_empty"), true);
+  }
+  if (items.length > BATCH_MAX) {
+    return sendToolResult(id, t("mcp.atom_tools.batch_too_many", { count: items.length, max: BATCH_MAX }), true);
+  }
+  const sections = [];
+  const receipts = [];
+  const counts = { ok: 0, failed: 0, declare: 0 };
+  // 每張的結果標籤；鍵都寫字面（語言表對帳數得到）
+  const labels = {
+    ok: t("mcp.atom_tools.batch_label_ok"),
+    failed: t("mcp.atom_tools.batch_label_failed"),
+    declare: t("mcp.atom_tools.batch_label_declare"),
+  };
+  for (const [i, item] of items.entries()) {
+    let got = null;
+    const capture = (_id, text, isError = false, meta = {}) => { got = { text: String(text), isError: !!isError, meta: meta || {} }; };
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      got = { text: t("mcp.atom_tools.batch_item_not_object"), isError: true, meta: {} };
+    } else if (item.items !== undefined) {
+      got = { text: t("mcp.atom_tools.batch_item_nested"), isError: true, meta: {} };
+    } else {
+      try { await toolAtomWrite(id, item, capture); } catch (e) {
+        got = { text: `atom_write error: ${e && e.message || e}`, isError: true, meta: {} };
+      }
+    }
+    if (!got) got = { text: t("mcp.atom_tools.batch_no_reply"), isError: true, meta: {} };
+    const status = !got.isError ? "ok" : got.meta.needDeclaration ? "declare" : "failed";
+    counts[status]++;
+    // 單張回覆裡的 receipt 行抽到整份回覆最後，一張一行
+    const body = got.text.split("\n").filter((line) => {
+      if (!line.startsWith("receipt: ")) return true;
+      receipts.push(line);
+      return false;
+    }).join("\n");
+    const title = typeof item?.title === "string" ? item.title : t("mcp.atom_tools.batch_no_title");
+    sections.push(`[${i + 1}/${items.length}] ${labels[status]} — ${title}\n${body}`);
+  }
+  const head = t("mcp.atom_tools.batch_head", { total: items.length, ok: counts.ok, failed: counts.failed, declare: counts.declare }) +
+    (counts.failed + counts.declare ? "\n" + t("mcp.atom_tools.batch_resend", { failed: labels.failed, declare: labels.declare }) : "");
+  const tail = receipts.length ? `\n\n${receipts.join("\n")}` : "";
+  return sendToolResult(id, [head, ...sections].join("\n\n") + tail, counts.ok === 0);
+}
+
+async function toolAtomWrite(id, args, send = sendToolResult) {
+  if (args.items !== undefined) return toolAtomWriteBatch(id, args);
   // dedupe 宣告 same 由 create 轉成 append 重進本函式時，每則回覆（含閘拒寫）開頭先講改併入哪張卡
   const routeNote = typeof args._dedupe_route === "string" ? `${args._dedupe_route}\n` : "";
-  const reply = (text, isError) => sendToolResult(id, routeNote + text, isError);
+  let quoteDropNote = "";   // quote 去識別失敗被丟掉的提示，所有 mode 成功回覆都帶
+  // meta 只有批次看（needDeclaration：閘要宣告，重送該張即可）；單張的 sendToolResult 不收第四參數
+  const reply = (text, isError, meta) => send(id, routeNote + text + (!isError && quoteDropNote ? "\n" + quoteDropNote : ""), isError, meta);
   let {
     title, scope, confidence, triggers, knowledge, actions, related, mode,
     project_cwd, skip_gate, skip_conflict_check,
@@ -176,7 +277,18 @@ async function toolAtomWrite(id, args) {
   }
 
   // V4: default scope, transparent legacy mapping
-  if (!scope) scope = "shared";
+  if (!scope) {
+    const prefHits = mode === "create" ? personalPrefHits(title, knowledge) : [];
+    if (prefHits.length) {
+      // 根層（~/.claude 或程式碼樹）不收 shared：叫人帶 shared 只會再被擋一次
+      const hits = prefHits.join(t("mcp.atom_tools.pref_hits_sep"));
+      const msg = inCoreTree(project_cwd || process.cwd())
+        ? t("mcp.atom_tools.personal_pref_needs_scope_root", { hits })
+        : t("mcp.atom_tools.personal_pref_needs_scope", { hits });
+      return reply(msg, true);
+    }
+    scope = "shared";
+  }
   if (scope === "project") {
     try { process.stderr.write(`[atom_write] scope=project is deprecated; mapped to shared\n`); } catch {}
     scope = "shared";
@@ -214,6 +326,23 @@ async function toolAtomWrite(id, args) {
     if (!rg.ok) return reply(`atom_write: ${rg.error}`, true);
   }
 
+  // 呼叫者傳的 quote 寫 global／org 前去專案名（判式單源 py lib/realm_gate.deidentify_quote）：
+  // 去不乾淨就丟掉 quote、卡照寫（fail-closed）；CLI 壞掉視同去不乾淨。專案層（shared／personal）不處理。
+  if (typeof quote === "string" && quote.trim() && (isOrg || scope === "global")) {
+    const dq = await spawnAtomCli("deidentify_quote", {
+      text: quote, cwd: args.project_cwd || process.cwd(), layer: isOrg ? "org" : "global",
+    });
+    const ex = (dq && dq.ok && dq.extra) || {};
+    if (typeof ex.quote === "string" && ex.quote) {
+      quote = ex.quote;
+    } else {
+      const reason = (dq && dq.ok && ex.reason) || "cli_error";
+      quote = undefined;
+      quoteDropNote = t("mcp.atom_tools.quote_dropped", { reason });
+      try { process.stderr.write(`[atom_write] quote dropped: ${reason}\n`); } catch {}
+    }
+  }
+
   // 個人隱私敏感資訊閘：所有 scope、所有 mode 都跑，skip_gate 不放行（判定單源 py lib/sensitive_gate.py）。
   // 一般卡：命中字眼要宣告；secret 卡：整張沒隱私不收、只有部分行是隱私要拆（secret_reason 可整張收）。
   {
@@ -244,6 +373,14 @@ async function toolAtomWrite(id, args) {
     return reply(`atom_write: ${lr0.error}`, true);
   }
   const loc = lr0.extra || {};
+  // 本人跨專案 personal（明給 cross_project，或從核心根呼叫自動落根層）也住根層、每個專案都注入：
+  // 跟 global 過同一道專案名掃描（py lib/realm_gate.check_global_write 單源；scope_reason 放行規則相同）。secret 卡不共享，不掃。
+  if (loc.personal_global && !secret) {
+    const rgp = await spawnAtomCli("realm_check", {
+      scope: "personal", project_cwd: project_cwd || process.cwd(), title, triggers, knowledge, actions, domain, scope_reason,
+    });
+    if (!rgp.ok) return reply(`atom_write: ${rgp.error}`, true);
+  }
   const slug = loc.slug;
   const baseDir = loc.base_dir, indexDir = loc.index_dir, indexRoot = loc.index_root;
   const scopeLabel = loc.scope_label;
@@ -296,20 +433,21 @@ async function toolAtomWrite(id, args) {
 
     let gateWarnings = [];
     let gateInfo = "";
+    // 去重只比「寫入者能 append 到」的層：global + ~/.claude 本地 atom + 當前專案
+    // 自己的 shared／role／personal。不限層會撞到別的專案、別人 personal 的 atom。衝突偵測比同一組層。
+    const gateLayers = dedupLayersFor(isOrg ? "org" : scope, baseDir, { role, user, personalGlobal: !!loc.personal_global, localLayer: loc.dedupe_local !== false });   // dedupe_local 由 py 判；舊 py 沒這欄＝照舊比本地層
     {
       // 閘一律跑：skip_gate 只跳 dedup／quality（py 端 skip_gate=true），預算與分型（kind／route_to／
       // 缺段／Depends）照做；「記住」與 skip_gate 都不等於可以把個案敘事整坨塞進 atom。
-      // 去重只比「寫入者能 append 到」的層：global + ~/.claude 本地 atom + 當前專案
-      // 自己的 shared／role／personal。不限層會撞到別的專案、別人 personal 的 atom。
-      const gateLayers = dedupLayersFor(isOrg ? "org" : scope, baseDir, { role, user, personalGlobal: !!loc.personal_global, localLayer: loc.dedupe_local !== false });   // dedupe_local 由 py 判；舊 py 沒這欄＝照舊比本地層
       const gateResult = await execWriteGate(knowledge.join("\n"), confidence, gateLayers, title,
-        { mode: "create", actions, depends, kind_hint, skip_gate: !!skip_gate, dedupe });   // title：指標卡去重門檻提高
+        { mode: "create", actions, depends, kind_hint, skip_gate: !!skip_gate, dedupe,
+          project_cwd: project_cwd || undefined, secret: !!secret });   // title：指標卡去重門檻提高；project_cwd：本機向量關著時 py 判這場的專案；secret：落 personal/<人>/secret/ 的卡不送伺服器比
       if (gateResult.need_declaration || (gateResult.action === "update" && gateResult.dedup_match)) {
         // 轉述 py reason（相似要宣告：候選卡＋三種寫法／舊行為 suggest update）；js 只補搜尋層與欄位 echo。
         // need_declaration 時 py 的 action 是 skip（讓還沒 Reload 的舊 js 照樣拒寫），所以要排在 skip 之前判
         return reply(
           `Write-gate: ${gateResult.reason} (searched layers: ${gateLayers.join(", ")})` +
-          (gateLines(gateResult) ? `\n${gateLines(gateResult)}` : ""), true);
+          (gateLines(gateResult) ? `\n${gateLines(gateResult)}` : ""), true, { needDeclaration: true });
       }
       if (gateResult.action === "skip") {
         return reply(gateRejectText(gateResult), true);
@@ -322,7 +460,7 @@ async function toolAtomWrite(id, args) {
           ...args, mode: "append", title: declared.of, scope: appendScope,
           ...(appendScope === "global" && { project_cwd: undefined }),
           dedupe: undefined, _dedupe_route: t("mcp.atom_tools.dedupe_route", { reason: gateResult.reason, why: declared.why }),
-        });
+        }, send);
       }
       if (declared && declared.verdict === "supersedes") {
         // 宣告取代：候選卡併進 Supersedes（目標存在／循環／核心保護照舊由 py build 裁決）
@@ -339,7 +477,11 @@ async function toolAtomWrite(id, args) {
     // Only shared scope. skip_conflict_check honored for migrations/tests.
     // dry_run 跳過：偵測器會落 .conflict.md 報告／_pending_review 草稿（副作用），預覽不該留痕。
     if (scope === "shared" && !skip_conflict_check && !dry_run) {
-      const cr = await execConflictDetector(knowledge.join("\n"), "shared", project_cwd, subdir, conflict, title);
+      const cr = await execConflictDetector(knowledge.join("\n"), "shared", project_cwd, subdir, conflict, title, gateLayers);
+      // 本機向量關著、衝突偵測問記憶伺服器沒問到：照寫，但一定講出來（不回「沒衝突」）
+      if (cr.similarity_unchecked) {
+        gateWarnings.push(similarityLine(cr, t("mcp.atom_tools.conflict_unchecked", { reason: cr.similarity_unchecked })));
+      }
       // 門檻候選要 AI 宣告是不是衝突（規則 CONFLICT_DECLARED_BY_AI）：沒宣告或沒涵蓋向量前幾名 → 不寫檔、列名單與寫法
       if (cr.verdict === "need_declaration") {
         const cands = (cr.candidates || []).map((c) =>   // ref：不同層同名時是 <layer>:<卡名>，of 照抄它
@@ -349,7 +491,7 @@ async function toolAtomWrite(id, args) {
           (cr.declaration_problem ? t("mcp.atom_tools.conflict_problem", { problem: cr.declaration_problem }) + "\n" : "") +
           t("mcp.atom_tools.conflict_pending_cands", { count: (cr.candidates || []).length }) + `\n${cands}\n` +
           t("mcp.atom_tools.conflict_criteria") + "\n" +
-          t("mcp.atom_tools.conflict_resend"), true);
+          t("mcp.atom_tools.conflict_resend"), true, { needDeclaration: true });
       }
       // 偵測器降級訊號（複驗不穩 / 跨分區 / LLM ERROR fail-open）→ 併入成功訊息浮出
       if (Array.isArray(cr.warnings) && cr.warnings.length) {
@@ -474,6 +616,7 @@ async function toolAtomWrite(id, args) {
       `MEMORY.md index updated.` +
       (gateInfo ? `\n${gateInfo}` : "") +
       (gateWarnings.length ? "\n" + t("mcp.atom_tools.write_gate_warning", { warnings: gateWarnings.join(t("mcp.atom_tools.list_sep")) }) : "") +
+      (indexLockLine(crx) ? "\n" + indexLockLine(crx) : "") +
       "\n" + receiptLine({
         op: "create", ok: true, atom: slug, path: filePath,
         index_ok: crx.index_ok !== false,
@@ -647,6 +790,7 @@ async function toolAtomWrite(id, args) {
       `Replaced atom: ${slug}.md (${confidence}, preserved conf=${accAfter.confirmations || 0} rh=${accAfter.readhits || 0}, author=${prevAuthor})\n` +
       `MEMORY.md index updated.\n` +
       (grInfo ? `${grInfo}\n` : "") +
+      (indexLockLine(ir.extra) ? indexLockLine(ir.extra) + "\n" : "") +
       receiptLine({ op: "replace", ok: true, atom: slug, path: filePath, index_ok: !!ir.ok, supersedes: supersedesOut })
     );
   }
@@ -817,6 +961,12 @@ async function toolAtomPromote(id, args) {
     );
   }
 
+  // 有設記憶伺服器：晉升只由伺服器判（本機不判門檻、不寫卡；execute 才排請求）。py lib/atom_io_cli promote_request 判一次；
+  // 沒設或問不到 → 照今天往下走（寫卡那步的 write_raw 仍會再問一次 server_proxy，不會變成兩個晉升者）
+  // cwd：這場的專案目錄（py 端靠它判這個專案在不在本機排除名單；atom_io_cli 本身以程式碼根為 cwd 起，判不出）
+  const srv = await spawnAtomCli("promote_request", { file_path: filePath, to: next, execute: !!execute, cwd: process.cwd() });
+  if (srv.ok && srv.extra && srv.extra.server) return sendToolResult(id, srv.extra.message);
+
   // 計數從 <atom>.access.json 讀，不走 parseAtomMeta（meta.confidence 仍從 .md 抽）
   const access = readAtomAccess(filePath);
   const readhits = access.readhits || 0;
@@ -881,7 +1031,7 @@ async function toolAtomPromote(id, args) {
   const finalContent = outLines.join("\n");
 
   // 走 lib.atom_io.write_raw funnel
-  const wrPromote = await funnelWriteRaw(filePath, finalContent, "mcp", "atom_promote");
+  const wrPromote = await funnelWriteRaw(filePath, finalContent, "mcp", "atom_promote", process.cwd());
   if (!wrPromote.ok) {
     return sendToolResult(id, `funnel write_raw failed: ${wrPromote.error}`, true);
   }
@@ -1008,6 +1158,7 @@ function spawnEditMetadata(filePath, fields) {
     "    related=p.get('related'),",
     "    tags=p.get('tags'),",
     "    entry=p.get('entry'),",
+    "    verified=p.get('verified'),",
     "    source='mcp',",
     ")",
     "print(json.dumps(r.to_dict(), ensure_ascii=False))",
@@ -1050,7 +1201,7 @@ function spawnEditMetadata(filePath, fields) {
 }
 
 async function toolAtomEditMeta(id, args) {
-  const { atom_name, scope, project_cwd, role, user, triggers, related, tags, entry } = args;
+  const { atom_name, scope, project_cwd, role, user, triggers, related, tags, entry, verified } = args;
 
   if (!atom_name || !scope) {
     return sendToolResult(id, "atom_edit_meta: atom_name and scope are required", true);
@@ -1066,9 +1217,10 @@ async function toolAtomEditMeta(id, args) {
   if (Array.isArray(related))  { fields.related = related;   changed.push("related"); }
   if (Array.isArray(tags))     { fields.tags = tags;         changed.push("tags"); }
   if (Array.isArray(entry))    { fields.entry = entry.map((e) => e.trim()); changed.push("entry"); }
+  if (verified === true)       { fields.verified = true;     changed.push("verified"); }
   if (changed.length === 0) {
     return sendToolResult(id,
-      "atom_edit_meta: at least one of triggers / related / tags / entry must be provided (array of string).",
+      "atom_edit_meta: at least one of triggers / related / tags / entry (array of string) or verified=true must be provided.",
       true);
   }
 
@@ -1112,6 +1264,7 @@ function toolAtomMove(id, args) {
     argv.push("--from", args.from, "--to", args.to);
     // scope 預設沿用索引既有值；明給才覆寫（atom-move.py --scope）
     if (args.scope) argv.push("--scope", args.scope);
+    if (typeof args.scope_reason === "string" && args.scope_reason) argv.push("--scope-reason", args.scope_reason);
   } else if (subcommand === "reconcile") {
     if (!args.at) {
       return Promise.resolve(sendToolResult(id, "atom_move reconcile: --at required", true));

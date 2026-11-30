@@ -1,21 +1,22 @@
 """
 handlers/session_end.py — SessionEnd hook handler
 
-收尾：DocDrift summary / state cleanup / extract worker / user-extract worker /
+收尾：DocDrift summary / state cleanup / 驗證暫存清理（ClaudeWork\\t\\，wg_work_temp_cleanup）/ extract worker / user-extract worker /
 session evaluator / iteration metrics / oscillation / self-iterate atoms /
 wisdom reflect / staging reminder / conflict detection / atom health fix /
-review marker / vector reindex / vcs-sync worker spawn（記憶庫上版控）。
+review marker / vector reindex / vcs-sync worker spawn（記憶庫上版控）/ memory-server worker spawn（有設記憶伺服器才派；
+full 模式先排 job/extract_hint）。有記憶伺服器（RemoteServer）時本機晉升掃描不判晉升、不折票（伺服器是唯一晉升者），其餘照跑。
 """
 
 import json
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from wg_core import (
     CLAUDE_DIR, CODE_DIR, WORKFLOW_DIR,
     _ensure_state, _now_iso, write_state,
     _atom_debug_error, v6_enabled, guard_family_on,
-    get_project_memory_dir, resolve_staging_dir,
+    get_project_memory_dir, resolve_staging_dir, get_transcript_path,
 )
 import i18n  # lib/（wg_core 已放進 sys.path）：給人看的提示走語言表
 from wg_atoms import (
@@ -69,6 +70,55 @@ def _se_sentinel_clear(session_id: str) -> None:
             p.unlink()
     except OSError:
         pass
+
+
+def _extract_hint_msgs(state: Dict[str, Any], transcript_path: Any = None) -> List[Dict[str, Any]]:
+    """job/extract_hint 的 msg：state.pending_user_extract（UPS 意圖偵測標為像決策的使用者原話）照回合併成
+    {turn, sentences[], assistant_prev?}。句子與回合序號用本機萃取同一套（hooks/user-extract-worker.py 的 candidate_text、
+    candidate_turn）：只有使用者自己打的字，貼上的材料、通知、一次性 session 指示都剔掉。
+    assistant_prev：逐字稿裡那回合之前助手最後一則文字（worker 的 candidate_assistant_prev：只取文字區塊、去程式碼圍欄、
+    前 200 字），同回合多筆取最早那筆的時間；沒有逐字稿或取不到就不帶。工具輸出與其他回合的使用者原話都不進摘要。"""
+    import importlib.util
+    import wg_core
+    from transcript import assistant_texts_with_time
+    spec = importlib.util.spec_from_file_location("user_extract_worker", wg_core.CODE_DIR / "hooks" / "user-extract-worker.py")
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    texts = assistant_texts_with_time(transcript_path) if transcript_path else []
+    by_turn: Dict[int, List[str]] = {}
+    first_cand: Dict[int, Dict[str, Any]] = {}
+    for cand in state.get("pending_user_extract") or []:
+        text, skip = worker.candidate_text(cand)
+        if skip:
+            continue
+        turn = worker.candidate_turn(cand)
+        first_cand.setdefault(turn, cand)
+        by_turn.setdefault(turn, []).extend(ln.strip() for ln in text.splitlines() if ln.strip())
+    msgs = []
+    for turn, lines in sorted(by_turn.items()):
+        if not lines:
+            continue
+        msg: Dict[str, Any] = {"turn": turn, "sentences": lines}
+        prev = worker.candidate_assistant_prev(first_cand[turn], texts)
+        if prev:
+            msg["assistant_prev"] = prev
+        msgs.append(msg)
+    return msgs
+
+
+def extract_hint_envelopes(proxy: Any, state: Dict[str, Any], session_id: str, transcript_path: Any,
+                           config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """記憶伺服器 full 模式要排的 job/extract_hint 信封（一回合一筆）；別的模式、沒開決策萃取 → 空清單。
+    事件 id 固定 extract_hint-<session>-<回合>：同場同回合重送（resume 再收尾、下一場開場補送沒收尾的這場）伺服器照 id 去重。
+    SessionEnd 與 hooks/memory-server-worker.py（補送上一場）共用這支。"""
+    if proxy.mode() != "full" or not (config.get("userExtraction") or {}).get("enabled", False):
+        return []
+    envs = []
+    for msg in _extract_hint_msgs(state, transcript_path):
+        env = proxy.event("job", "extract_hint", msg)
+        env["id"] = f"extract_hint-{session_id}-{msg['turn']}"
+        envs.append(env)
+    return envs
 
 
 WORKER_ENV = "WG_SESSION_END_WORKER"   # 背景 worker 自己跑本 handler 時帶著：不再派第二層
@@ -143,6 +193,14 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
         print(f"SessionEnd cleanup error: {e}", file=sys.stderr)
     if guard:
         chain_store.session_cleanup(session_id)   # 連鎖斷路器：這個 session 的快照；7 天沒動的別 session 快照與連鎖帳（刪不掉浮 stderr）
+        # 驗證暫存：%SystemDrive%\ClaudeWork\t\ 底下放超過 work_temp_cleanup.max_age_hours 的子資料夾刪掉；刪了幾個、刪不掉的原因都印
+        try:
+            import wg_work_temp_cleanup
+            for _wt_line in wg_work_temp_cleanup.run(config):
+                print(_wt_line, file=sys.stderr)
+        except Exception as e:
+            print(i18n.t("hook.wg_work_temp_cleanup.error", tag="[Guardian:WorkTemp]", root="ClaudeWork\\t",
+                         err=f"{type(e).__name__}: {e}"), file=sys.stderr)
 
     rc = config.get("response_capture", {})
     # session_end 全文萃取 worker 的唯一下游是 session_end_flush（已停產）；
@@ -219,7 +277,13 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
 
     vcs_sync_reason = "session_end"
     try:
-        si_results = _self_iterate_atoms(state, config)
+        try:
+            from lib.server_proxy import RemoteServer, get_proxy   # 有記憶伺服器：伺服器是唯一晉升者與折票者，本機只跳過判晉升與折票
+            decide = not isinstance(get_proxy(state.get("session", {}).get("cwd", "")), RemoteServer)
+        except ImportError as e:   # 載不到客端＝不可能有伺服器：照本機判晉升與折票（同沒設伺服器），說一聲
+            print(f"[memory-server] lib.server_proxy not importable ({e}); promotion decided locally", file=sys.stderr)
+            decide = True
+        si_results = _self_iterate_atoms(state, config, decide=decide)
         if si_results.get("promoted"):
             for p in si_results["promoted"]:
                 print(
@@ -374,6 +438,28 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
     except Exception as e:
         # spawn 失敗絕不能拖垮 SessionEnd；改動留在工作樹，下個 SessionStart advisory 會浮出
         print(i18n.t("hook.session_end.vcs_sync_worker_failed", error=e), file=sys.stderr)
+
+    # 記憶伺服器 full 模式：這場被意圖偵測標為像決策的使用者原話，一回合一筆 job/extract_hint 排進佇列（隨下面那批送出）。
+    # 沒設伺服器＝LocalServer，mode() 固定 decide，不送
+    try:
+        from lib.server_proxy import get_proxy
+        _proxy = get_proxy(cwd)
+        if _proxy.mode() == "full":
+            _transcript = input_data.get("transcript_path") or get_transcript_path(session_id, cwd)
+            for _hint in extract_hint_envelopes(_proxy, state, session_id, _transcript, config):
+                _proxy.enqueue(_hint)
+    except Exception as e:
+        print(f"[memory-server] extract hints not queued: {type(e).__name__}: {e}", file=sys.stderr)
+
+    # 記憶伺服器：有設定就派背景行程把事件佇列送一批、拿回信，hello 標 ended=true（沒設定＝LocalServer，不派、不印）
+    try:
+        from lib.server_proxy import PHASE_END, get_proxy
+        _ms_pid = get_proxy(cwd).submit_later(session_id, phase=PHASE_END,
+                                              started_at=str((state.get("session") or {}).get("started_at") or ""))
+        if _ms_pid:
+            print(f"memory-server worker spawned (pid={_ms_pid})", file=sys.stderr)
+    except Exception as e:
+        print(f"[memory-server] submit worker failed: {type(e).__name__}: {e}", file=sys.stderr)
 
     # 走到這裡＝收尾完整跑完 → 拆哨兵（timeout 砍掉時到不了這行，哨兵殘留告警）
     _se_sentinel_clear(session_id)

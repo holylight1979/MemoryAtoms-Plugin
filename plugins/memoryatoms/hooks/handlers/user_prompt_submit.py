@@ -43,6 +43,8 @@ from wg_atoms import (
     _update_topic_tracker,
 )
 from wg_extraction import _maybe_spawn_failure_extraction
+from wg_atoms_selfreport import (enabled as selfreport_enabled, instruction as selfreport_instruction,
+                                 order_by_appearance as selfreport_order)
 from handlers.ups_gates import run_pre_gates
 from handlers.ups_context import build_context
 from handlers.ups_search import INJECT_GUARD_LOG, collect_matched_atoms, retrieval_query
@@ -285,6 +287,15 @@ def handle_user_prompt_submit(
         state["fix_escalation_triggered"] = True
         lines.append(fix_esc)
 
+    # 記憶範圍問卷退路：第一輪、且 session 不是全新開場（續接／壓縮／清除時 SessionStart 的注入可能沒帶到）→ 再出同一段；沒宣告才出。
+    # 範圍宣告只給記憶伺服器用：沒設伺服器（lib/server_config，只讀設定檔）不出，問卷那支也不載
+    if not non_human and not (state.get("topic_tracker") or {}).get("prompt_count") \
+            and (state.get("session") or {}).get("source", "startup") != "startup":
+        from lib.server_config import server_configured
+        if server_configured():
+            from handlers.session_start_project import memory_scope_lines
+            lines.extend(memory_scope_lines(str(input_data.get("cwd") or "")))
+
     # Evasion 上輪命中 → 注入舉證要求，放在這則注入最前面（排在其他注入後面時模型只做新請求、不理舉證）
     ev = state.get("evasion_flag")
     if ev:
@@ -334,10 +345,14 @@ def handle_user_prompt_submit(
     # per-turn 注入記錄（每 turn 覆寫）：只存「本 turn 實際送出」的 atom + 檔路徑，
     # 供 Stop 做注入→使用→結果 (α,β) 歸因。被最終裁切丟掉的不算注入。
     # 無注入 turn → 覆寫為 []（清上一 turn）。
-    state["turn_injected"] = [
+    # 排成卡標頭在注入區塊裡出現的順序：同一回合尾端自報（wg_atoms_selfreport）用這個順序的 1..N 編號回報
+    state["turn_injected"] = selfreport_order([
         {"name": nm, "path": str(atom_source_dirs[nm] / f"{nm}.md")}
         for nm in delivered if nm in atom_source_dirs
-    ]
+    ], lines)
+    # 有送出卡才要 AI 在回覆最後一行寫用了哪幾張；接在裁切之後，不被預算裁掉
+    if state["turn_injected"] and selfreport_enabled(config):
+        lines.append(selfreport_instruction())
     # 單調遞增 turn 序號 → Stop 端 per-turn 一次性歸因守門（防 blocked turn 重複計）。
     state["turn_seq"] = int(state.get("turn_seq", 0)) + 1
     # turn 起點的重試計數快照：Stop 的 outcome 只看本 turn 增量（累計值留給 FixEscalation）。

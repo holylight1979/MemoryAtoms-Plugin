@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -121,17 +122,78 @@ def discover_layers(
             if _accept(label):
                 layers.append((label, path, kind))
 
-    # Additional atom directories (config-driven)
+    # Additional atom directories (config-driven)：帶 kind 的是伺服器的 repo 複本（照客端同一套層名），沒帶的照舊 extra:<name>
     if additional_dirs:
         for entry in additional_dirs:
             name = entry.get("name", "extra")
             dir_path = Path(entry.get("path", ""))
-            if dir_path.is_dir():
-                label = f"extra:{name}"
-                if not layer_filter or layer_filter in ("all", name, label):
-                    layers.append((label, dir_path, "extra"))
+            if not dir_path.is_dir():
+                continue
+            if entry.get("kind"):
+                layers.extend(t for t in repo_layers(entry) if _accept(t[0]))
+                continue
+            label = f"extra:{name}"
+            if not layer_filter or layer_filter in ("all", name, label):
+                layers.append((label, dir_path, "extra"))
 
     return layers
+
+
+# ─── 伺服器的 repo 複本：層名跟客端同一套 ─────────────────────────────────────
+# 伺服器部署腳本寫入的 additional_atom_dirs 一筆 {name, path, kind, hash?, declared?, skip_files?}；客端設定不寫 kind，不走這段。
+# 客端送來的層清單（global、shared:<hash>…）才對得上伺服器索引裡的層名；<hash> 是範圍宣告檔算的 8 碼專案代碼
+# （lib/memory_scope.project_hash），沒宣告的 repo 用遠端網址雜湊前 8 碼（沒遠端才用 repo 名小寫）。
+REPO_KINDS = ("root", "project", "org")
+ORG_LAYER_LABEL = "org"
+REPO_LOCAL_LABEL = "local"   # 根層 repo 複本的 memory/_local/（進了版控、只在 ~/.claude 有用的本地卡）
+REPO_SCAN = "repo"   # 掃描種類：同 recursive（遞迴、跳底線開頭的夾），另外任何一層的 secret/ 都不收
+
+
+def repo_layers(entry: Dict[str, Any]) -> List[Tuple[str, Path, str]]:
+    """一筆帶 kind 的 additional_atom_dirs → [(層名, 目錄, 掃描種類)]。
+      root    path＝repo 的 memory/：整棵一層 global（personal/ 與底線開頭的夾不算進 global），
+              personal/<u>/ 各一層 personal:global:<u>（auto/ 與底線開頭的不是層），_local/ 一層 local
+      project path＝repo 的 .claude/memory/：跟客端 discover_v4_sublayers 同一支，專案那段換成 hash
+              （shared:<hash>、role:<hash>:<r>、personal:<hash>:<u>；根目錄的舊扁平卡與 failures/ 都算 shared）
+      org     path＝組織層 repo 的 .claude/memory/：整棵一層 org
+    kind 不認得、project 沒 hash：stderr 一行、這筆不收。"""
+    from wg_core import discover_v4_sublayers
+
+    kind = entry.get("kind")
+    mem = Path(entry.get("path", ""))
+    if kind == "root":
+        out = [("global", mem, REPO_SCAN)]
+        if (mem / "_local").is_dir():
+            out.append((REPO_LOCAL_LABEL, mem / "_local", REPO_SCAN))
+        personal_root = mem / "personal"
+        if personal_root.is_dir():
+            out += [(f"personal:global:{pd.name}", pd, REPO_SCAN) for pd in sorted(personal_root.iterdir())
+                    if pd.is_dir() and pd.name != "auto" and not pd.name.startswith("_")]
+        return out
+    if kind == "org":
+        return [(ORG_LAYER_LABEL, mem, REPO_SCAN)]
+    if kind == "project" and entry.get("hash"):
+        return [(label, path, REPO_SCAN if scan == "recursive" else scan)
+                for label, path, scan in discover_v4_sublayers(str(entry["hash"]), mem)]
+    print(f"[indexer] additional_atom_dirs {entry.get('name')!r}: kind {kind!r} without a usable layer "
+          f"(kinds {REPO_KINDS}; project needs hash), not indexed", file=sys.stderr)
+    return []
+
+
+def _entry_labels(entry: Dict[str, Any]) -> List[str]:
+    """這筆 additional_atom_dirs 產出的層名（skip_files 對到這幾層）。"""
+    if entry.get("kind"):
+        return [label for label, _path, _scan in repo_layers(entry)]
+    return [f"extra:{entry.get('name', 'extra')}"]
+
+
+def undeclared_repos(additional_dirs: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """沒有範圍宣告檔的 repo 複本（照 repo 長相猜層；專案的 hash 是遠端網址雜湊前 8 碼，沒遠端才是 repo 名小寫）：/health 列給管理者看。"""
+    out = []
+    for entry in additional_dirs or []:
+        if entry.get("kind") and entry.get("declared") is False:
+            out.append({k: entry[k] for k in ("name", "kind", "hash") if k in entry})
+    return out
 
 
 def discover_atoms(
@@ -149,10 +211,9 @@ def discover_atoms(
     local_seen_rels: set = set()  # 本地層新舊兩根同相對路徑時只收先列的（新位置）那張
 
     extra_skip: Dict[str, set] = {}
-    if additional_dirs:
-        for entry in additional_dirs:
-            name = f"extra:{entry.get('name', 'extra')}"
-            extra_skip[name] = set(entry.get("skip_files", []))
+    for entry in additional_dirs or []:
+        for label in _entry_labels(entry):
+            extra_skip.setdefault(label, set()).update(entry.get("skip_files", []))
 
     # Backward compat：若呼叫者傳的是 2-tuple list，補上 "recursive" kind
     norm_layers: List[Tuple[str, Path, str]] = []
@@ -197,6 +258,8 @@ def discover_atoms(
                 continue  # 舊安裝留下的 episodic/ 不是卡：內容是當時的原話，不進索引
             if layer_name == "global" and rel_parts[:1] == ("personal",):
                 continue  # 全域 personal 子夾走 personal:global:<user> 層，不進 global
+            if (is_extra or kind == REPO_SCAN) and SECRET_DIR_NAME in rel_parts[:-1]:
+                continue  # 伺服器拉下來的 repo 複本：進了版控的個人卡照收（本人選擇的），任何一層的 secret/ 都不送去算向量
             if layer_name.startswith("personal:") and rel_parts[0] == SECRET_DIR_NAME:
                 continue  # 個人隱私敏感資訊不送去算向量（embedding 可能在別台主機）
             if md_file.name in SKIP_FILENAMES:
@@ -216,9 +279,12 @@ def discover_atoms(
             atoms.append((layer_name, md_file, rel))
 
         if include_distant and not is_extra:
+            # _distant 是平的 glob、不經上面的 secret 檢查；repo 複本的層另外擋 secret/
             distant_dir = mem_dir / "_distant"
             if distant_dir.is_dir():
                 for sub in sorted(distant_dir.iterdir()):
+                    if kind == REPO_SCAN and sub.name == SECRET_DIR_NAME:
+                        continue
                     if sub.is_dir():
                         for md_file in sorted(sub.glob("*.md")):
                             rel = str(md_file.relative_to(mem_dir))
@@ -447,9 +513,9 @@ class OllamaEmbedder:
     def is_available(self) -> bool:
         return self._client.is_available("embedding")
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
-        """Embed a batch of texts via OllamaClient."""
-        embeddings = self._client.embed(texts)
+    def embed(self, texts: List[str], timeout: Optional[float] = None) -> List[List[float]]:
+        """Embed a batch of texts via OllamaClient. timeout 不給＝ollama_client 的預設（建索引走這條）；搜尋查詢句由 searcher 給短的。"""
+        embeddings = self._client.embed(texts) if timeout is None else self._client.embed(texts, timeout=timeout)
         if embeddings and self._dimension is None:
             self._dimension = len(embeddings[0])
         return embeddings
@@ -562,7 +628,7 @@ def _embed_input(record: Dict[str, Any]) -> str:
     """
     title = record.get("title") or record.get("atom_name", "")
     layer = record.get("layer", "")
-    if layer == LOCAL_ATOMS_LAYER_LABEL:
+    if layer in (LOCAL_ATOMS_LAYER_LABEL, REPO_LOCAL_LABEL):
         # local realm：file_path 相對本地根（memory/_local/ 或相容期的 _AIDocs/_atoms/），父目錄鏈即 domain 階層（如 Tools、MemDev/x）
         domain = str(Path(record.get("file_path", "")).parent).replace("\\", "/")
         if domain and domain != ".":
@@ -577,6 +643,10 @@ def _embed_input(record: Dict[str, Any]) -> str:
 
 DB_DIR = CLAUDE_DIR / "memory" / "_vectordb"
 TABLE_NAME = "atom_chunks"
+# 每次刪列、加列都會多一個版本，舊版本的資料檔不會自己消失（實測積到 2,937 版、1.36 GB，壓完 285 MB）。
+# 寫完索引後版本數過門檻就壓縮；保留最近一小時的版本，別的程序手上還開著的舊快照不會被清掉。
+COMPACT_MIN_VERSIONS = 50
+COMPACT_KEEP = timedelta(hours=1)
 
 
 def _get_db():
@@ -688,14 +758,17 @@ def build_index(
         texts = [_embed_input(r) for r in records]
         if verbose:
             print(f"[indexer] Embedding {len(texts)} chunks...")
+        import numpy as np
         batch_size = 16
-        all_vecs: List[List[float]] = []
+        # 每段向量一到手就存成 float32 陣列（表裡本來就存 float32）：存成 Python float 串列時一個數字佔 32 位元組，
+        # 1.4 萬段 × 4096 維就是 1.9 GB；float32 陣列是 4 位元組，同樣的量 0.23 GB
+        all_vecs: List[Any] = []
         for i in range(0, len(texts), batch_size):
             batch = texts[i:i + batch_size]
             for attempt in range(3):
                 try:
                     vecs = embedder.embed(batch)
-                    all_vecs.extend(vecs)
+                    all_vecs.extend(np.asarray(v, dtype=np.float32) for v in vecs)
                     break
                 except Exception as e:
                     if attempt < 2:
@@ -731,6 +804,8 @@ def build_index(
             # fail-open 但浮訊號（可觀測性鐵律：降級不阻斷但要告知）
             print(f"[indexer] incremental stale cleanup skipped: {e}", file=sys.stderr)
 
+    compaction = _compact_db_table(db)
+
     elapsed = time.time() - t0
     stats = {
         "atoms_found": len(atoms),
@@ -744,6 +819,8 @@ def build_index(
     }
     if stale_stats is not None:
         stats["stale_cleanup"] = stale_stats
+    if compaction is not None:
+        stats["compaction"] = compaction
 
     if verbose:
         print(f"[indexer] Done: {total_chunks} chunks from {len(atoms) - skipped} atoms in {elapsed:.1f}s")
@@ -767,6 +844,98 @@ def _write_records(db, records: List[Dict[str, Any]], incremental: bool) -> None
         print(f"[indexer] incremental write failed ({type(e).__name__}: {e}); table kept, no overwrite",
               file=sys.stderr)
         raise
+
+
+def _compact_if_needed(table, min_versions: int = COMPACT_MIN_VERSIONS,
+                       keep: timedelta = COMPACT_KEEP) -> Dict[str, Any]:
+    """版本數 ≥ min_versions 才壓縮資料檔並清掉比 keep 舊的版本。
+    不刪「沒被任何版本引用、又還新」的檔（delete_unverified 維持 False）：那可能是別的程序寫到一半的。
+    失敗 stderr 一行、回 error，不往外丟（建索引本身已完成，壓縮只是收尾）。"""
+    try:
+        before = len(table.list_versions())
+        if before < min_versions:
+            return {"skipped": True, "versions": before}
+        t0 = time.time()
+        table.optimize(cleanup_older_than=keep, delete_unverified=False)
+        return {"skipped": False, "versions_before": before, "versions_after": len(table.list_versions()),
+                "seconds": round(time.time() - t0, 2)}
+    except Exception as e:
+        print(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def _compact_db_table(db) -> Optional[Dict[str, Any]]:
+    """表存在才壓縮；表不存在（從沒建過索引）回 None。"""
+    try:
+        if TABLE_NAME not in db.table_names():
+            return None
+        table = db.open_table(TABLE_NAME)
+    except Exception as e:
+        print(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        return {"error": f"{type(e).__name__}: {e}"}
+    return _compact_if_needed(table)
+
+
+# 向量索引（近似比對）：設定 vector_search.ann_index 有寫才建；伺服器部署寫 IVF_HNSW_SQ（實測比對 0.089→0.020 秒、
+# top-8 召回 1.000）；IVF_PQ 預設參數召回掉到 0.79，不收。客端沒寫這個鍵＝不建，照舊逐筆比。
+ANN_INDEX_KINDS = ("IVF_HNSW_SQ",)
+
+
+def _vector_index(table) -> Optional[Any]:
+    """表上 vector 欄的那個索引（IndexConfig）；沒有回 None。"""
+    return next((ix for ix in table.list_indices() if list(ix.columns) == ["vector"]), None)
+
+
+def ensure_ann_index(kind: Optional[str]) -> Optional[Dict[str, Any]]:
+    """寫完索引後呼叫：kind 沒給回 None、什麼都不做。表上沒有這種索引（或種類不對）→ 建一次（replace，用全部列訓練）；
+    已有同種索引但有增量加進來、還沒進索引的列 → optimize 併進去（不重練）；都進了就不動。失敗只在 stderr 記一行、回 {"error"}：查詢照常，沒進索引的列
+    LanceDB 自己逐筆比。"""
+    if not kind:
+        return None
+    if kind not in ANN_INDEX_KINDS:
+        print(f"[indexer] ann_index {kind!r} not supported (only {', '.join(ANN_INDEX_KINDS)}); searching without an index",
+              file=sys.stderr)
+        return {"error": f"unsupported kind {kind}"}
+    try:
+        db = _get_db()
+        if TABLE_NAME not in db.table_names():
+            return {"kind": kind, "built": False, "reason": "no table"}
+        table = db.open_table(TABLE_NAME)
+        current = _vector_index(table)
+        stats = table.index_stats(current.name) if current is not None else None
+        if stats is not None and stats.index_type == kind and not stats.num_unindexed_rows:
+            return {"kind": kind, "built": False, "reason": "up to date"}
+        t0 = time.time()
+        if stats is not None and stats.index_type == kind:
+            # 已有同種索引、只是有新列：optimize 把新列併進既有索引（不重練），順便清舊版本
+            table.optimize(cleanup_older_than=COMPACT_KEEP, delete_unverified=False)
+            return {"kind": kind, "built": False, "optimized": True, "seconds": round(time.time() - t0, 2)}
+        table.create_index(metric="cosine", index_type=kind, vector_column_name="vector", replace=True)
+        return {"kind": kind, "built": True, "seconds": round(time.time() - t0, 2)}
+    except Exception as e:  # noqa: BLE001  建不起來不擋索引本身：查詢照暴力比
+        print(f"[indexer] ann index {kind} not built ({type(e).__name__}: {e}); searches fall back to brute force",
+              file=sys.stderr)
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def index_view() -> Dict[str, Any]:
+    """向量庫概況：{"layers": {層名: 卡數}, "index": {"exists", "kind", "unindexed_rows"}}。讀一次表（只取兩欄），
+    服務在開機與每次寫完索引後呼叫、存在記憶體給 /health。表不在＝都空。"""
+    empty_index = {"exists": False, "kind": None, "unindexed_rows": None}
+    db = _get_db()
+    if TABLE_NAME not in db.table_names():
+        return {"layers": {}, "index": empty_index}
+    table = db.open_table(TABLE_NAME)
+    rows = table.search().select(["layer", "atom_name"]).limit(max(1, table.count_rows())).to_list()
+    cards: Dict[str, set] = {}
+    for row in rows:
+        cards.setdefault(row.get("layer", ""), set()).add(row.get("atom_name", ""))
+    current = _vector_index(table)
+    if current is None:
+        return {"layers": {k: len(v) for k, v in sorted(cards.items())}, "index": empty_index}
+    stats = table.index_stats(current.name)
+    return {"layers": {k: len(v) for k, v in sorted(cards.items())},
+            "index": {"exists": True, "kind": stats.index_type, "unindexed_rows": stats.num_unindexed_rows}}
 
 
 def _delete_atom_rows(table, layer_val: str, atom_val: str) -> int:
@@ -854,6 +1023,7 @@ def cleanup_stale_chunks(
 
     stats = _delete_stale_keys(table, current_keys, verbose=verbose)
     stats["current_atoms"] = len(current_keys)
+    stats["compaction"] = _compact_if_needed(table)
     if verbose:
         print(f"[cleanup] stale={stats['deleted_atoms']} atoms, "
               f"{stats['deleted_chunks']} chunks removed")
@@ -890,11 +1060,14 @@ def search_vectors(
     top_k: int = 10,
     layer_filter: Optional[str] = None,
     layer_clause: Optional[str] = None,
+    raise_errors: bool = False,
 ) -> List[Dict[str, Any]]:
     """Search LanceDB table by vector. Returns list of dicts with _distance.
 
     `layer_clause`（V4）優先於 `layer_filter`：呼叫者已組好 SQL 字串（例如
     role filter combo）就直接傳，搜尋端不再二次解析。
+    raise_errors：True 時查詢出錯往上丟（記憶伺服器 POST /search 要回 vector_error 讓客端退關鍵字）；
+    預設 False＝吞掉回空清單（本機服務其他路維持舊行為）。
     """
     try:
         db = _get_db()
@@ -921,6 +1094,8 @@ def search_vectors(
         results = q.to_list()
         return results
     except Exception:
+        if raise_errors:
+            raise
         return []
 
 

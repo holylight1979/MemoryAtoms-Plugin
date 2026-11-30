@@ -30,7 +30,7 @@ for p in (CODE_DIR, CODE_DIR / "hooks", CODE_DIR / "tools"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from lib.atom_index_json import load_atom_index_json, save_atom_index_json, upsert_atom, delete_atom  # noqa: E402
+from lib.atom_index_json import index_lock, load_atom_index_json, save_atom_index_json, upsert_atom, delete_atom  # noqa: E402
 from lib.atom_locations import (  # noqa: E402
     GLOBAL_MEMORY_DIR, scope_from_index_path, scope_layout_classified, SCOPE_LAYOUT_MARK,
 )
@@ -81,9 +81,10 @@ def cmd_status(mem: Path) -> int:
 
 
 def cmd_mark(mem: Path) -> int:
-    data = load_atom_index_json(mem)
-    data["layout"] = SCOPE_LAYOUT_MARK
-    save_atom_index_json(mem, data)
+    with index_lock(mem):   # 讀→改→存同一把鎖
+        data = load_atom_index_json(mem)
+        data["layout"] = SCOPE_LAYOUT_MARK
+        save_atom_index_json(mem, data)
     print(json.dumps({"memory_dir": str(mem), "marked": SCOPE_LAYOUT_MARK}, ensure_ascii=False))
     return 0
 
@@ -188,6 +189,20 @@ def _shared_target_dir(mem: Path, slug: str, triggers: List[str]) -> Path:
     return mem / "shared"
 
 
+def _move_gate_error(am, src_md: Path, dst_dir: Path, dst_index: Path, dry_run: bool) -> Optional[str]:
+    """搬進根層前過 atom-move 的 core_target_gate（personal 只給本人＋專案名掃描）；擋下回原因，放行回 None。
+    那支閘擋下時印 stderr 後 sys.exit，這裡接住、取出原因。"""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(buf):
+            am.core_target_gate(dst_dir, dst_index, dry_run=dry_run, src_md=src_md)
+    except SystemExit:
+        return buf.getvalue().strip().removeprefix("ERROR ").strip() or "rejected by atom-move gate"
+    return None
+
+
 def cmd_apply(mem: Path, decisions_path: Path, dry_run: bool) -> int:
     am = _load_module("atom_move_for_classify", CODE_DIR / "tools" / "atom-move.py")
     sync = _load_module("sync_atom_index_for_classify", CODE_DIR / "tools" / "sync-atom-index.py")
@@ -228,6 +243,11 @@ def cmd_apply(mem: Path, decisions_path: Path, dry_run: bool) -> int:
             dst_md = dst_dir / src_md.name
             entry["to"] = str(dst_md)
             entry["scope"] = scope
+            if decision == "cross_project":
+                gate_err = _move_gate_error(am, src_md, dst_dir, dst_index, dry_run)
+                if gate_err:   # 跟 atom-move 同一道閘：卡主不是本人、或內容帶專案名 → 不搬
+                    print(f"[classify] {slug}: {gate_err}", file=sys.stderr)
+                    entry["error"] = gate_err; report.append(entry); continue
             if not dry_run:
                 if dst_md.exists():
                     entry["error"] = "target exists"; report.append(entry); continue

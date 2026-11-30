@@ -9,7 +9,8 @@ prompt_cache（CC ≥2.1.251）只取 hit_ratio＋warm 顯示 `cache91%`，首�
 資料源（全部本地檔讀取、無 subprocess、pure stdlib）：
   - workflow/state-<session_id>.json → 改檔數 / 讀檔數 / 知識佇列
     （accessed_files 由 Stop 端從 transcript 尾段回收，更新頻率 = 每 turn 一次）
-  - workflow/vector_ready.flag      → vector 服務健康（SessionStart 健檢寫入）
+  - workflow/vector_ready.flag      → vector 服務健康（SessionStart 健檢寫入）；旗標不在時再問
+    lib/server_proxy 本機向量開不開（vector_search.client_vector）：關著、這場問得到記憶伺服器 → vec→srv
   - workflow/aec-report/<sid>-t*.json（最大 turn）→ 本輪 AEC severity
 
 Fail-open 必告知：state 缺失/壞檔 → 顯示 `WG:?`（不裝沒事）；stdin 壞 → 印最小
@@ -62,8 +63,40 @@ def _cache_segment(data: dict) -> str:
     return f"{color}cache{ratio * 100:.0f}%{RESET}"
 
 
-def _guardian_segments(session_id: str) -> list[str]:
-    """讀 Guardian state / vector flag / AEC report → 各段字串。壞檔即 WG:?。"""
+def _vector_segment(cwd: str | None) -> str:
+    """vec✓＝本機向量服務就緒（vector_ready.flag）；旗標不在、本機向量關著、這場問得到記憶伺服器 → vec→srv
+    （語意搜尋走伺服器，不是壞了）；其餘 vec✗。"""
+    if (WORKFLOW_DIR / "vector_ready.flag").exists():
+        return f"{GREEN}vec✓{RESET}"
+    if _vector_via_server(cwd):
+        return f"{GREEN}vec→srv{RESET}"
+    return f"{RED}vec✗{RESET}"
+
+
+def _vector_via_server(cwd: str | None) -> bool:
+    """本機向量關著（lib/server_proxy.ServerProxy.local_vector_on，hooks 同一個判法）而且這場有伺服器可問
+    （vector_blind_reason 回空：不是沒設伺服器、不是排除／私人工作區、伺服器也沒說沒收這個專案）。判不出回 False（照舊紅 vec✗）。"""
+    try:
+        if not _server_configured():
+            return False   # 沒設伺服器：不載 lib/server_proxy
+        from lib.edition import layered_config
+        from lib.server_proxy import ServerProxy
+        proxy = ServerProxy.from_config(CLAUDE_DIR, cwd=cwd)
+        vector_config = layered_config(WORKFLOW_DIR / "config.json").get("vector_search") or {}
+        return not proxy.local_vector_on(vector_config) and proxy.vector_blind_reason() == ""
+    except Exception:  # noqa: BLE001  狀態列不能炸：判不出就當沒走伺服器，紅 vec✗ 照樣看得到
+        return False
+
+
+def _server_configured() -> bool:
+    """資料根設了記憶伺服器（lib/server_config.server_configured：只讀設定檔，跟 lib/server_proxy.read_server_config 同一支）。
+    沒設＝ServerProxy 必是 LocalServer，不必載 lib/server_proxy（每次刷新都是新行程，載它要多花幾十毫秒）。"""
+    from lib.server_config import server_configured
+    return server_configured(CLAUDE_DIR)
+
+
+def _guardian_segments(session_id: str, cwd: str | None = None) -> list[str]:
+    """讀 Guardian state / vector flag / AEC report → 各段字串。壞檔即 WG:?。cwd＝這場的工作目錄（判 vec→srv 用）。"""
     segs: list[str] = []
     state_path = WORKFLOW_DIR / f"state-{session_id}.json"
     try:
@@ -78,10 +111,7 @@ def _guardian_segments(session_id: str) -> list[str]:
     except (OSError, ValueError):
         segs.append(f"{RED}WG:?{RESET}")  # state 不可讀 → 降級可見，不裝沒事
 
-    if (WORKFLOW_DIR / "vector_ready.flag").exists():
-        segs.append(f"{GREEN}vec✓{RESET}")
-    else:
-        segs.append(f"{RED}vec✗{RESET}")
+    segs.append(_vector_segment(cwd))
 
     sev = _latest_aec_severity(session_id)
     if sev:
@@ -124,7 +154,8 @@ def main() -> None:
     for seg in (_ctx_segment(data), _cache_segment(data)):
         if seg:
             parts.append(seg)
-    parts.extend(_guardian_segments(data.get("session_id") or ""))
+    cwd = data.get("cwd") or (data.get("workspace") or {}).get("current_dir") or None
+    parts.extend(_guardian_segments(data.get("session_id") or "", cwd))
     print(f" {DIM}·{RESET} ".join(parts))
 
 

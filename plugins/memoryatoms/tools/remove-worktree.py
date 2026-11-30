@@ -22,6 +22,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "hooks"))
 from lib.i18n import t  # noqa: E402
+from lib.wg_platform import no_window_flags  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):   # Windows 預設編碼印不出中文
     if hasattr(_stream, "reconfigure"):
@@ -30,7 +31,8 @@ for _stream in (sys.stdout, sys.stderr):   # Windows 預設編碼印不出中文
 
 def _git(*args: str, cwd: str = "."):
     r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=120)
+                       encoding="utf-8", errors="replace", timeout=120,
+                       creationflags=no_window_flags())
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
 
 

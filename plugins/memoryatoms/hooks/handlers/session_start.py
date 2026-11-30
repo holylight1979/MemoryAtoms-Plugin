@@ -48,6 +48,7 @@ from atom_spec import SCOPE_DIR_NAMES   # lib/：共用名字
 from atom_index_json import has_indexable_cards   # lib/：索引讀成 0 筆時分「還沒有卡」與「索引壞了」
 from atom_taxonomy import TaxonomyUnavailable, load_taxonomy   # lib/（wg_core 已放進 sys.path）
 from degraded import session_lines as degraded_session_lines   # lib/：開場紅字的單一出處
+from degraded import server_step_failed   # lib/：記憶伺服器步驟沒做成時畫面出一行（同一處一次）
 from edition import config_layers   # lib/：哪幾層設定檔算數（插件版出廠那層也算）
 from wg_evasion import (
     _load_oscillation_warnings, _check_periodic_review_due,
@@ -70,8 +71,10 @@ from handlers.session_start_sentinels import (   # noqa: F401
 )
 from handlers.session_start_vector import _vector_package_notice   # noqa: E402
 from handlers.session_start_vector import (   # noqa: F401
-    _refresh_vector_flag, _vector_index_advisory, _notify_vector_down,
+    _refresh_vector_flag, _vector_index_advisory, _notify_vector_down, _server_rebuild_vector, VECTOR_FLAG_OFF,
+    local_vector_off_lines,
 )
+from wg_atoms_vector import local_vector_on   # 本機向量開不開（vector_search.client_vector）
 from handlers.session_start_vcs import (   # noqa: F401
     _spawn_pull_sync, _maybe_spawn_provenance_backfill, _unpushed_advisory,
     _index_conflict_advisory, _svn_index_conflict_advisory, _vcs_ignore_advisory,
@@ -82,7 +85,7 @@ from handlers.session_start_index import (   # noqa: F401
 )
 from handlers.session_start_project import (   # noqa: F401
     _scope_layout_advisory, _aidocs_opening_lines, _local_catalog_lines, _org_advisory,
-    _project_memory_nudge, _project_root_notice, _first_session_hint_lines, _project_rules_advisory,
+    _project_memory_nudge, _project_root_notice, _first_session_hint_lines, _project_rules_advisory, memory_scope_lines,
 )
 from handlers.session_start_state import (   # noqa: F401
     _root_fingerprint_matches, _CARRY_ON_REBUILD, floor_turn_seq, carry_on_rebuild,
@@ -297,11 +300,12 @@ def handle_session_start(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
 
     # ── 寫 state、清舊 state 與向量旗標、輸出、背景起向量服務
     write_state(session_id, state)
-    _cleanup_and_refresh_vector_flag(config, vector_flag, lines)
+    _cleanup_and_refresh_vector_flag(config, vector_flag, lines, cwd)
     _hook_lap("清舊 state 與向量旗標")
     _hook_timing.claim_output()
     print(_ss_output(lines, resume_note))
     _spawn_vector_starter(config, state, session_id)
+    _spawn_memory_server_hello(state, session_id, cwd)
     sys.exit(0)
 
 
@@ -316,6 +320,7 @@ def _opening_root_lines(cwd: str, source: str, config: Dict[str, Any], v6: bool)
     try:
         root_res = resolve_project_root(cwd) if (resolve_project_root and cwd) else None
         root_lines = _project_root_notice(root_res, cwd)
+        root_lines = [*root_lines, *memory_scope_lines(cwd)]   # 記憶範圍問卷指示（沒宣告才出；fail-open 在函式內）
     except Exception as e:
         _atom_debug_error("session_start:project_root", e)
     if v6 and guard_family_on(config):   # 部位表骨架提示（OverviewHub，守門家族）：插件版不出廠 lib/overview_scaffold.py
@@ -474,6 +479,7 @@ def _open_new_session(input_data: Dict[str, Any], config: Dict[str, Any], sessio
                                  input_data=input_data, source=source))
     vector_flag = _vector_flag_lines(lines, config, state)
     lines.extend(degraded_session_lines(state))
+    _memory_server_lines(lines, config, cwd, vector_flag, ask_surveys=source not in ("compact", "resume"))
     _lap_or_degrade("健檢", session_id, state, lines)
 
     # ── 版控同步
@@ -681,7 +687,13 @@ def _skill_index_check(lines: List[str], config: Dict[str, Any], state: Optional
 
 def _vector_flag_lines(lines: List[str], config: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """向量服務旗標：ping 一次更新旗標。服務還在才問索引狀態（服務沒回應就不問：Windows 連關著的埠要等滿逾時，
-    多問一次就多等一秒）；服務沒回應看要不要出紅字。回旗標結果（出錯回 "error"），收尾段看它決定要不要再 ping。"""
+    多問一次就多等一秒）；服務沒回應看要不要出紅字。回旗標結果（出錯回 "error"），收尾段看它決定要不要再 ping。
+    本機向量關著（vector_search.client_vector；接了記憶伺服器的預設）→ 不報服務沒起，舊服務還在跑就請它結束、整場沒有語意搜尋
+    就印一行原因（session_start_vector.local_vector_off_lines），回 VECTOR_FLAG_OFF。"""
+    cwd = ((state or {}).get("session") or {}).get("cwd") or None
+    if not local_vector_on(config, cwd):
+        lines.extend(local_vector_off_lines(config, cwd))
+        return VECTOR_FLAG_OFF
     try:
         vector_flag = _refresh_vector_flag(config)
     except Exception as e:
@@ -692,6 +704,34 @@ def _vector_flag_lines(lines: List[str], config: Dict[str, Any], state: Optional
     elif vector_flag == "cleared":
         _notify_vector_down(config)
     return vector_flag
+
+
+def _memory_server_lines(lines: List[str], config: Dict[str, Any], cwd: str, vector_flag: Optional[str],
+                         ask_surveys: bool = False) -> None:
+    """有設記憶伺服器（RemoteServer）才有：回信快取裡給這台的紅字（同一份回信只印一次）、伺服器太久沒回應、
+    伺服器要求重建本機向量庫（vector_flag＝同一場 ping 向量服務的結果）。沒設伺服器（LocalServer）不讀不寫、不加行。
+    ask_surveys：管理者發的問卷（[Guardian:Survey]）只在新開場問；compact／resume 不再插問。
+    沒設伺服器（lib/server_config：只讀設定檔）連 wg_memory_server_start 與 lib/server_proxy 都不載。"""
+    try:
+        if not _server_configured():
+            return
+        import wg_memory_server_start   # 用到才載：載不到（版本缺檔）落 debug log 並出一行 stderr，開場照走
+        proxy = wg_memory_server_start.remote_proxy(cwd)
+        if proxy is None:
+            return
+        lines.extend(wg_memory_server_start.opening_lines(proxy))
+        if ask_surveys:
+            lines.extend(wg_memory_server_start.survey_lines(proxy))
+        lines.extend(_server_rebuild_vector(config, proxy.rebuild_flag, vector_flag))
+    except Exception as e:
+        _atom_debug_error("session_start:memory_server", e)
+        server_step_failed("session_start:memory_server", e)
+
+
+def _server_configured() -> bool:
+    """這台設了記憶伺服器（lib/server_config：只讀設定檔，不載 lib/server_proxy）；沒設＝LocalServer，記憶伺服器那幾步都不做。"""
+    from lib.server_config import server_configured
+    return server_configured()
 
 
 def _role_lines(lines: List[str], v4_user: str, v4_roles: List[str], v4_mgmt: bool,
@@ -891,23 +931,41 @@ def _contract_sentinels(lines: List[str], v6: bool, state: Dict[str, Any]) -> No
 # ─── 寫 state 之後 ───────────────────────────────────────────────────────────
 
 
-def _cleanup_and_refresh_vector_flag(config: Dict[str, Any], vector_flag: Optional[str], lines: List[str]) -> None:
+def _cleanup_and_refresh_vector_flag(config: Dict[str, Any], vector_flag: Optional[str], lines: List[str],
+                                     cwd: str = "") -> None:
     """清舊 state；vector_flag 是 None（沿用舊 state 那條沒有健檢段、沒 ping 過）就在這裡 ping 向量服務。
     服務已暖則保留 flag（省冷啟動 no_flag 空窗），只有 health ping 失敗才拆（fail-closed）。
-    這一 ping 也照新開場那樣看服務狀態、補向量的開場紅字：服務狀態在兩場之間會變，resume／compact 一樣要報。"""
+    這一 ping 也照新開場那樣看服務狀態、補向量的開場紅字與記憶伺服器那幾行：服務狀態在兩場之間會變，resume／compact 一樣要報。"""
     try:
         _cleanup_old_states()
     except Exception as e:
         print(f"SessionStart cleanup error: {e}", file=sys.stderr)
 
     if vector_flag is None:
-        _vector_flag_lines(lines, config)
+        vector_flag = _vector_flag_lines(lines, config)
         lines.extend(degraded_session_lines())
+        _memory_server_lines(lines, config, cwd, vector_flag)
+
+
+def _spawn_memory_server_hello(state: Dict[str, Any], session_id: str, cwd: str) -> None:
+    """有記憶伺服器時派一支背景行程送一批（hello 帶 started_at＝這場開場時間、ended=false）：伺服器從這一刻就看得到這場連著，
+    順便帶走上一場殘留的佇列、補送這台沒收尾的上一場（hooks/memory-server-worker.py）。hook 本身零網路、不等（派完就走）；
+    沒設伺服器（LocalServer）與排除的專案不派；沒設伺服器時不載 lib/server_proxy。"""
+    try:
+        if not _server_configured():
+            return
+        from lib.server_proxy import PHASE_START, get_proxy
+        get_proxy(cwd).submit_later(session_id, phase=PHASE_START,
+                                    started_at=str((state.get("session") or {}).get("started_at") or ""))
+    except Exception as e:   # 派不起來不擋開場；事件留在佇列，下一個時機再送
+        _atom_debug_error("session_start:memory_server_hello", e)
+        server_step_failed("session_start:memory_server_hello", e)
 
 
 def _spawn_vector_starter(config: Dict[str, Any], state: Dict[str, Any], session_id: str) -> None:
     """Vector service：fire-and-forget 啟動器（自癒／觀測邏輯在 starter.py）。設定關掉、同 cwd 已有活著的 session、
-    或這次已降級就不起：輸出送出後行程還得在上限內結束（Claude Code 取消時不保證採用已印的輸出）。"""
+    或這次已降級就不起：輸出送出後行程還得在上限內結束（Claude Code 取消時不保證採用已印的輸出）。
+    本機向量關著（vector_search.client_vector；接了記憶伺服器的預設）也不起。"""
     _vector_cfg = config.get("vector_search", {})
     if not (_vector_cfg.get("enabled", True) and _vector_cfg.get("auto_start_service", True)
             and not state.get("_skip_vector_init") and not _hook_timing.degraded()):
@@ -915,6 +973,8 @@ def _spawn_vector_starter(config: Dict[str, Any], state: Dict[str, Any], session
     import vector_venv   # lib/
     if vector_venv.plugin_edition() and not vector_venv.lancedb_available():
         return   # 插件版沒跑 setup-vector：連 starter 都不起（開場邀請那行已講）
+    if not local_vector_on(config, (state.get("session") or {}).get("cwd") or None):
+        return   # 本機向量關著（接了記憶伺服器的預設）：不起本機向量服務，語意搜尋問伺服器
     try:
         starter = CODE_DIR / "tools" / "memory-vector-service" / "starter.py"
         _bg_kwargs: dict = {

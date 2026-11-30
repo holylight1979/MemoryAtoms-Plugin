@@ -55,7 +55,10 @@ from lib.atom_index_json import (  # noqa: E402
 from lib.atom_access import (  # noqa: E402
     move_atom_pair, access_sidecar_path, prune_empty_parents,
 )
-from lib.atom_io import write_raw, edit_metadata, _audit_log, _gen_audit_id  # noqa: E402
+from lib.atom_io import write_raw, edit_metadata, _audit_log, _gen_audit_id, same_user  # noqa: E402
+from lib.identity import current_user  # noqa: E402
+from lib.realm_gate import check_global_write  # noqa: E402
+from lib.sensitive_gate import SECRET_DIR_NAME  # noqa: E402
 from lib.atom_spec import find_aka_line, find_related_line, slugify, split_related  # noqa: E402
 from lib.atom_locations import (  # noqa: E402
     FAILURES_ROOT_NAME, core_write_target, unclassified_error, validate_category_path,
@@ -180,7 +183,39 @@ def special_realm_reason(p: Path) -> Optional[str]:
     return None
 
 
-def core_target_gate(to_dir: Path, dst_index: Path, *, dry_run: bool) -> tuple:
+def personal_owner(to_dir: Path, memory_root: Path) -> Optional[str]:
+    """目標在某記憶根的 personal/<u>/（或 personal/auto/<u>/）底下 → 回 u；不在 personal 樹回 None。"""
+    try:
+        rel = Path(to_dir).resolve(strict=False).relative_to(Path(memory_root).resolve(strict=False))
+    except ValueError:
+        return None
+    segs = [s for s in rel.as_posix().split("/") if s and s != "."]
+    if segs[:1] != ["personal"] or len(segs) < 2:
+        return None
+    if segs[1] == "auto":
+        return segs[2] if len(segs) >= 3 else None
+    return segs[1]
+
+
+def realm_gate_for_move(src_md: Path, scope_reason: Optional[str]) -> None:
+    """搬進根層（global 範疇樹、本人跨專案 personal）前跑寫卡同一道專案名掃描（lib/realm_gate.check_global_write）；
+    專名以來源卡所在專案推導。命中就 _fail；scope_reason 對字面「此專案」的放行規則同 atom_write。"""
+    try:
+        text = src_md.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        _fail(f"cannot read source for realm gate: {e}")
+    # 跟 atom_write 掃同一批欄位：標題、Trigger、正文段落；檔頭其他欄（Source、Quote、Related…）不掃
+    header, _sep, body = text.partition("\n## ")
+    title = next((ln[2:].strip() for ln in header.splitlines() if ln.startswith("# ")), src_md.stem)
+    trigger = next((ln.split(":", 1)[1].strip() for ln in header.splitlines() if ln.startswith("- Trigger:")), "")
+    err = check_global_write(str(src_md.parent), title=title, triggers=[trigger], knowledge=[body],
+                             scope_reason=scope_reason)
+    if err:
+        _fail(err)
+
+
+def core_target_gate(to_dir: Path, dst_index: Path, *, dry_run: bool,
+                     src_md: Optional[Path] = None, scope_reason: Optional[str] = None) -> tuple:
     """全域 memory/ 樹內的目標資料夾必須是合法範疇：回 (canon_to_dir, note)。
 
     - `memory/Failures[/<主題>]`：失敗家族 Lv1，名稱經 validate_category_path 放行。
@@ -189,7 +224,13 @@ def core_target_gate(to_dir: Path, dst_index: Path, *, dry_run: bool) -> tuple:
     - `memory/personal/<user>[/secret]`：個人層沒有範疇清單，直接放行（寫錯地方的卡要搬得進 secret/）。
     - `memory/` 根（無範疇段）：寫入閘（taxonomy.gate_enabled）開 → 拒；關 → 放行（遷移期）。
     專案層 index（非全域）不在本閘範圍，原樣回傳。
+    兩道跟 atom_write 同判法的閘（任何 index 都跑第一道）：
+    - 目標是 personal/<u>/ 而 u 不是本人 → 拒（personal 只給本人注入）。
+    - 全域樹內、不是 secret/ 的目標 → 來源卡過專案名掃描（src_md 給了才跑）。
     """
+    owner = personal_owner(to_dir, dst_index)
+    if owner is not None and not same_user(owner, current_user()):
+        _fail(t("hook.atom_io.personal_not_self", current=current_user(), user=owner))
     if not is_global_index(dst_index):
         return to_dir, None
     try:
@@ -197,6 +238,9 @@ def core_target_gate(to_dir: Path, dst_index: Path, *, dry_run: bool) -> tuple:
     except ValueError:
         return to_dir, None
     segs = [s for s in rel.as_posix().split("/") if s and s != "."]
+    into_secret = segs[:1] == ["personal"] and segs[2:3] == [SECRET_DIR_NAME]
+    if src_md is not None and not into_secret:
+        realm_gate_for_move(src_md, scope_reason)
     if segs[:1] == ["personal"] and len(segs) >= 2:
         if not dry_run:
             Path(to_dir).mkdir(parents=True, exist_ok=True)
@@ -414,7 +458,8 @@ def cmd_move(args):
         if reason:
             _fail(t("cli.atom_move.managed_dir_target", lbl=lbl, reason=reason))
 
-    to_dir, gate_note = core_target_gate(to_dir, dst_index, dry_run=args.dry_run)
+    to_dir, gate_note = core_target_gate(to_dir, dst_index, dry_run=args.dry_run,
+                                         src_md=src_md, scope_reason=args.scope_reason)
 
     dst_md = to_dir / src_md.name
     if dst_md.resolve(strict=False) == src_md.resolve():
@@ -623,6 +668,8 @@ def main():
     mv.add_argument("--to", required=True, help="target folder (subfolder under a memory-root is OK)")
     mv.add_argument("--scope", default=None,
                     help="explicitly set index scope (default: preserve existing)")
+    mv.add_argument("--scope-reason", default=None,
+                    help="one sentence why a literal project reference is cross-project (same as atom_write scope_reason)")
     mv.add_argument("--dry-run", action="store_true")
     mv.set_defaults(func=cmd_move)
 
