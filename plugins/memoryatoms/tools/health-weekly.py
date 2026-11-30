@@ -493,11 +493,15 @@ def _instructions_loaded_block(days: int = 7) -> list[str]:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
+    bad = 0   # 讀不懂的行（多支 hook 行程同時追加互蓋留下的）：略過、計數、報一行
     for line in lines:
+        if not line.strip():
+            continue
         try:
             rec = json.loads(line)
             at = datetime.fromisoformat(str(rec.get("at", "")))
-        except (ValueError, TypeError, json.JSONDecodeError):
+        except (ValueError, TypeError, AttributeError):   # AttributeError：截斷後剩下合法但不是物件的 JSON（如數字）
+            bad += 1
             continue
         if at.tzinfo is None:
             at = at.astimezone()
@@ -513,6 +517,8 @@ def _instructions_loaded_block(days: int = 7) -> list[str]:
     if compacted:
         n = len(compacted)
         out.append(t("cli.health_weekly.reload_after_compact", sessions=n, claude_md=sum('CLAUDE.md' in f for f in compacted.values()), memory_md=sum('MEMORY.md' in f for f in compacted.values())))
+    if bad:
+        out.append(t("cli.health_weekly.instructions_loaded_bad", count=bad))
     return out
 
 

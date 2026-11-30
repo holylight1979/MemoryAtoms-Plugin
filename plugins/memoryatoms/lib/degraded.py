@@ -51,7 +51,7 @@ _values: Dict[str, Dict[str, object]] = {}   # 功能 → notify 帶的值（解
 _delivered: Set[str] = set()     # 已經交給 session_lines 呼叫端的功能
 
 
-def t(key: str, **values: object) -> str:
+def t(key: str, /, **values: object) -> str:
     """語言表（第一次真的降級才載）。鍵一律寫字面字串，工具才掃得到。"""
     try:
         from .i18n import t as table_text

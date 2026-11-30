@@ -47,7 +47,7 @@ STATUS_BROKEN = "broken"
 
 
 
-def t(key: str, **values: object) -> str:
+def t(key: str, /, **values: object) -> str:
     """語言表取字（用到才載：project_root 會在 hook 熱路徑載本模組，不在頂層匯入 i18n）。"""
     try:
         from . import i18n

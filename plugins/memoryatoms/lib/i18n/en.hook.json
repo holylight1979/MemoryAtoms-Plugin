@@ -249,6 +249,7 @@
  "hook.hub_config.unknown_key": "Unknown setting key \"{entry}\"",
  "hook.hub_config.unknown_subkey": "{name} has an unknown key \"{entry}\"",
  "hook.hub_config.validator_internal": "internal config validation error (not a bad setting but a validator bug; the traceback is in the atom-debug log): {error}",
+ "hook.instructions_loaded.lock_busy": "[workflow-guardian] instructions-loaded could not take the log lock ({error}); writing without it",
  "hook.instructions_loaded.workflow_guardian_instructions_loaded": "[workflow-guardian] instructions-loaded failed to record: {error}",
  "hook.lang_guard.language_guard_english_makes": "[Language guard] English makes up {pct}% of this reply (threshold {th_pct}%); the preference is Traditional Chinese conversation; please reply in Traditional Chinese (code/comments/paths are exempt).",
  "hook.local_migrate.conflict": "[local-migrate] Stopped tidying the old local-card location: {count} files exist under both {old}/ and {new}/ (e.g. {sample}); neither side was overwritten. See the list: python tools/atom-set-realm.py migrate-local --dry-run",

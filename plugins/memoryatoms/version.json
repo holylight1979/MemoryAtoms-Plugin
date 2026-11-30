@@ -1,7 +1,7 @@
 {
   "_doc": "版本標識檔。guardian＝Workflow Guardian（hooks + MCP server）版本，Dashboard 標題與 MCP serverInfo 顯示；atom_memory＝原子記憶系統版本；release_date＝此版本正式發布日；release_theme＝此版本主題一句話。程式讀者：tools/workflow-guardian-mcp/lib/paths.js（只取 guardian / atom_memory）與 tools/install.py --verify（確認本檔可讀）；文件讀者 TECH.md。",
-  "guardian": "6.8.0",
+  "guardian": "6.8.1",
   "atom_memory": "6.1",
   "release_date": "2026-11-30",
-  "release_theme": "Memory-server client and extension mount points, all dormant with no server configured: a team can run a memory server that promotes cards from everyone's usage, and resident programs can plug into the protocol, installer, hooks and MCP without editing core files. Also scope declarations per workspace, new guards shipped off, and a month of fixes."
+  "release_theme": "Concurrent writes to the instructions-loaded log no longer corrupt each other (a short lock, never blocking), the weekly health check skips and reports unreadable lines instead of crashing, and t() takes its key positionally so a placeholder named key can never collide again."
 }

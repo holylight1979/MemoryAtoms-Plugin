@@ -251,6 +251,7 @@
  "cli.health_weekly.index_drift": "Project-layer atom index drift: {msg}",
  "cli.health_weekly.injection_effect": "Injection effect: top useful {useful} / token tax {tax} / zero-exposure candidates {dead}",
  "cli.health_weekly.instructions_loaded": "Rules / index loads (last {days} days; Logs/instructions-loaded.jsonl): ",
+ "cli.health_weekly.instructions_loaded_bad": "  (skipped {count} unreadable lines in instructions-loaded.jsonl, usually left over from concurrent writes by older versions; those lines can be deleted, the rest of the log stays)",
  "cli.health_weekly.key_count": "{name} {count}",
  "cli.health_weekly.kind_items": "{kind} {count} item(s) ({names})",
  "cli.health_weekly.last_at": "last {date}",

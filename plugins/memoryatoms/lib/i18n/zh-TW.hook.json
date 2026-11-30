@@ -249,6 +249,7 @@
  "hook.hub_config.unknown_key": "未知的設定鍵「{entry}」",
  "hook.hub_config.unknown_subkey": "{name} 有未知鍵「{entry}」",
  "hook.hub_config.validator_internal": "設定驗證內部錯誤（不是設定寫錯，是驗證器 bug，traceback 在 atom-debug log）：{error}",
+ "hook.instructions_loaded.lock_busy": "[workflow-guardian] instructions-loaded 帳鎖拿不到（{error}），不加鎖照寫",
  "hook.instructions_loaded.workflow_guardian_instructions_loaded": "[workflow-guardian] instructions-loaded 記帳失敗: {error}",
  "hook.lang_guard.language_guard_english_makes": "[語言守衛] 本次回應英文佔比 {pct}%（門檻 {th_pct}%），偏好繁中對話；請改用繁體中文回應（code/註解/路徑不受此限）。",
  "hook.local_migrate.conflict": "[local-migrate] 本地卡舊位置收尾停下：{count} 個檔在 {old}/ 和 {new}/ 兩邊都有（例：{sample}），兩邊都沒覆蓋；看清單：python tools/atom-set-realm.py migrate-local --dry-run",

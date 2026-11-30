@@ -251,6 +251,7 @@
  "cli.health_weekly.index_drift": "專案層 atom index drift：{msg}",
  "cli.health_weekly.injection_effect": "注入效果：top 有用 {useful} / token 稅 {tax} / 零曝光候選 {dead}",
  "cli.health_weekly.instructions_loaded": "規則／索引載入（近 {days} 天；Logs/instructions-loaded.jsonl）：",
+ "cli.health_weekly.instructions_loaded_bad": "  （instructions-loaded.jsonl 有 {count} 行讀不懂、已略過，多半是舊版多行程同時寫入留下的；這幾行可刪，其餘紀錄保留）",
  "cli.health_weekly.key_count": "{name} {count} 筆",
  "cli.health_weekly.kind_items": "{kind} {count} 筆（{names}）",
  "cli.health_weekly.last_at": "最後 {date}",

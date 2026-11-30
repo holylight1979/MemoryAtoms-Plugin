@@ -114,8 +114,9 @@ def _table(name: str, file: Path) -> Dict[str, str]:
     return _tables[name]
 
 
-def t(key: str, **values: object) -> str:
-    """取目前語言的文字；{name} 換成 values 的值，values 沒給的 {name} 原樣留著（訊息裡的字面大括號不受影響）。"""
+def t(key: str, /, **values: object) -> str:
+    """取目前語言的文字；{name} 換成 values 的值，values 沒給的 {name} 原樣留著（訊息裡的字面大括號不受影響）。
+    key 只收位置參數：佔位叫 {key} 時呼叫端寫 key=x 也不會撞成 TypeError（multiple values for argument 'key'）。"""
     language = current_language()
     name, file = _table_of(key, language)
     text = _table(name, file).get(key)
