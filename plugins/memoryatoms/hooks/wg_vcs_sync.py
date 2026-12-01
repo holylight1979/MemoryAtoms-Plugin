@@ -70,6 +70,7 @@ from wg_platform import (  # noqa: E402
 from atom_spec import ALL_INDEX_FILES  # lib/（wg_core 已放進 sys.path）
 from atom_locations import LEGACY_LOCAL_ATOMS_REL  # lib/：本地卡舊位置（相容期）
 from sensitive_gate import secret_value_found  # lib/
+from count_markers import COUNT_MARKER_DOCS, strip_count_markers  # lib/：計數標記文件與「只差標記」的比法
 import i18n  # lib/：給人看的提示走語言表
 
 SYNC_DIR = WORKFLOW_DIR / "vcs-sync"
@@ -85,7 +86,7 @@ DEFAULTS: Dict[str, Any] = {
     "root_pathspecs": ["memory", "_AIDocs/_atoms"],
     "project_pathspecs": [".claude/memory"],
     # 根層非記憶但隨 atom 寫入連動的檔（sync_doc_counts 的計數標記）：只進 pathspec、不進 mem_dirs
-    "root_extra_pathspecs": ["TECH.md", "TECH.zh-TW.md", "_AIDocs/_INDEX.md", "_AIDocs/DocIndex-System.md"],
+    "root_extra_pathspecs": list(COUNT_MARKER_DOCS),
     # 組織層 repo 根的非記憶路徑：週用量截圖、組織工具（tools/）、組織設定（config/，例 AD 群組對照表 config/roles.json）。
     # 沒列的路徑出現在上游提交裡，自動拉取會當非記憶提交停住；改這份要連 workflow/config.json 的同名清單一起改（那份整份蓋過這裡）
     "org_extra_pathspecs": ["usage-snapshots", "tools", "config"],
@@ -749,7 +750,9 @@ class _Stop(Exception):
 
 def _run(cmd: List[str], cwd: Path, timeout: float, env: Dict[str, str],
          text: bool = True) -> subprocess.CompletedProcess:
-    kw: Dict[str, Any] = {"capture_output": True, "timeout": timeout, "env": env, "cwd": str(cwd)}
+    # stdin 一律 DEVNULL：子行程不該讀輸入（git 不會卡在等帳密）；無主控台時繼承的 stdin 代碼也可能已無效
+    kw: Dict[str, Any] = {"capture_output": True, "timeout": timeout, "env": env, "cwd": str(cwd),
+                          "stdin": subprocess.DEVNULL}
     if text:
         kw.update(text=True, encoding="utf-8", errors="replace")
     return subprocess.run(cmd, **kw, **_NO_WINDOW)
@@ -878,13 +881,6 @@ def _git_changed_files(git, t: SyncTarget, exclude: Sequence[str]) -> List[Tuple
     return entries
 
 
-_COUNT_MARKER_RE = re.compile(r"(<!-- ([a-z][a-z0-9-]*) -->).*?(<!-- /\2 -->)", re.S)
-
-
-def _strip_count_markers(text: str) -> str:
-    return _COUNT_MARKER_RE.sub(r"\1\3", text.replace("\r\n", "\n"))
-
-
 def _marker_only_change(git, t: SyncTarget, path: str) -> bool:
     """單檔 pathspec（root_extra_pathspecs 的 TECH.md 等文件）只代上計數標記的變動（規則 EXTRA_DOC_MARKER_ONLY）：
     跟 HEAD 比、拿掉 `<!-- x -->…<!-- /x -->` 標記內的數字後要一模一樣；HEAD 沒有、檔已刪或讀不到都不算。
@@ -896,7 +892,7 @@ def _marker_only_change(git, t: SyncTarget, path: str) -> bool:
         new = (t.root / path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
-    return _strip_count_markers(r.stdout or "") == _strip_count_markers(new)
+    return strip_count_markers(r.stdout or "") == strip_count_markers(new)
 
 
 # Windows 單條指令列上限 32767 字；逐檔 pathspec 超過這個量就改走 --pathspec-from-file（短清單照舊放指令列，

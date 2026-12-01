@@ -146,12 +146,14 @@ def _named_claude(path: str) -> bool:
 
 
 def find_claude() -> Optional[str]:
-    """claude 指令的絕對路徑；找不到回 None，下一步由呼叫端給。安裝器、ensure-mcp、health-weekly 共用這一支。依序：
+    """claude 指令的絕對路徑；找不到回 None，下一步由呼叫端給。安裝器、ensure-mcp、health-weekly、沃克共用這一支。依序：
     1. 環境變數 CLAUDE_CODE_EXECPATH：宿主（Claude Desktop、VS Code）起 claude 時給的位置；hook 行程不一定有
     2. PATH 上的 claude
     3. ~/.local/bin/claude(.exe)：原生安裝器的位置（排程器、裝完還沒重開的終端機，PATH 常沒有它）
     4. CLAUDE_PID 反查執行檔：Claude Code 給每個子行程（hook 也有），值就是跑這個行程的那支 claude
-    5. 最後退路：祖先行程裡最近一支叫 claude 的（只取最近那支：再往上可能是 Claude Desktop 主程式）
+    5. 祖先行程裡最近一支叫 claude 的（只取最近那支：再往上可能是 Claude Desktop 主程式）
+    6. 最後退路：編輯器的 Claude Code 擴充自帶的那支（見 _extension_claude；只裝成擴充、又不是從 claude 底下起的行程，
+       例如工作排程器起的沃克，前五條都落空）
     1、4、5 不是照名字找到的，都要先過 _claude_code_cli 確認才用。"""
     exe = os.environ.get("CLAUDE_CODE_EXECPATH", "").strip()
     if exe and _claude_code_cli(exe):
@@ -167,7 +169,41 @@ def find_claude() -> Optional[str]:
     if owner and _claude_code_cli(owner):
         return owner
     nearest = _nearest_claude_ancestor()
-    return nearest if nearest and _claude_code_cli(nearest) else None
+    if nearest and _claude_code_cli(nearest):
+        return nearest
+    return _extension_claude() or None
+
+
+# 家目錄底下各編輯器的資料夾：Claude Code 裝成編輯器擴充時，擴充資料夾裡自帶一支原生 claude
+EDITOR_DIRS = (".vscode", ".vscode-insiders", ".cursor", ".antigravity-ide", ".windsurf")
+EXTENSION_PREFIX = "anthropic.claude-code-"   # 擴充資料夾名＝這段＋版本（Windows 另接 -win32-x64 之類的平台）
+_EXTENSION_VERSION = re.compile(r"\d+(?:\.\d+)*")
+_extension_claude_cache = ""   # 上次找到的那支：檔還在就直接用（擴充升級刪掉舊資料夾後才重掃）；「沒有」不記，之後裝了擴充下次就找得到
+
+
+def _extension_version(exe: Path) -> Tuple[int, ...]:
+    """<擴充資料夾>/resources/native-binary/claude(.exe) 的擴充版本（2.1.333-win32-x64 → (2, 1, 333)）；資料夾名讀不出版本回 ()。"""
+    m = _EXTENSION_VERSION.match(exe.parents[2].name[len(EXTENSION_PREFIX):])
+    return tuple(int(x) for x in m.group().split(".")) if m else ()
+
+
+def _extension_claude() -> str:
+    """編輯器擴充自帶的 claude：~/<EDITOR_DIRS>/extensions/anthropic.claude-code-<版本>…/resources/native-binary/claude(.exe)，
+    各編輯器合起來取版本最大的（同版本取 EDITOR_DIRS 排前面的）。照名字與固定位置找到，跟 ~/.local/bin 一樣不另外跑 --version。
+    找到新的一支 stderr 記一行（排程器底下沒有主控台，記得到的地方才看得到用了哪支）；都沒有回空字串。"""
+    global _extension_claude_cache
+    if _extension_claude_cache and os.path.isfile(_extension_claude_cache):
+        return _extension_claude_cache
+    found: List[Path] = []
+    for editor in EDITOR_DIRS:
+        found += (Path.home() / editor / "extensions").glob(f"{EXTENSION_PREFIX}*/resources/native-binary/{claude_cli_name()}")
+    best = max(found, key=_extension_version, default=None)
+    if best is None:
+        return ""
+    _extension_claude_cache = str(best)
+    if sys.stderr is not None:
+        sys.stderr.write(f"[wg_platform] claude 用編輯器擴充自帶的那支：{best}\n")
+    return _extension_claude_cache
 
 
 @functools.lru_cache(maxsize=8)

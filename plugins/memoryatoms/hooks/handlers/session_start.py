@@ -2,7 +2,7 @@
 handlers/session_start.py — SessionStart hook handler（事件入口與流程）
 
 handle_session_start 是目錄：一行一步，步驟函式照呼叫順序排在它下面（每段結束都有 _hook_lap 計時，超時降級送出已備好的行）：
-前置（專案根宣告、缺詞表紅字與核心規則、log 輪替、同 session 去重）→ 沿用舊 state（compact／resume）或新開場
+前置（工具子行程入口、專案根宣告、缺詞表紅字與核心規則、log 輪替、同 session 去重）→ 沿用舊 state（compact／resume）或新開場
 （拉取同步、索引自癒、候選池、索引校驗、健檢與向量旗標、各種提示）→ 標記檔與回顧提示 → 服務檢查與哨兵 → 寫 state 輸出
 → 背景起向量服務。步驟之間的狀態走參數與回傳：開場行 lines 與 state 明著傳、就地加改，後段要用的值由前段回傳。
 步驟函式留在本檔、不拆出去：它們用的名字（read_state、WORKFLOW_DIR、REALM_AUTOMOVE_MARKER…）測試在本模組上換。
@@ -246,7 +246,8 @@ def handle_session_start(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
     v6 = v6_enabled(config)     # 關＝只送 9e476fd0 就有的開場注入與提示
     guard = guard_family_on(config)   # 關（插件版）＝不拍 git 快照（殘檔帳本用，收尾檢核不出廠）
 
-    # ── 前置：開場一定送的行、log 輪替、同 session 去重、讀舊 state
+    # ── 前置：工具子行程的入口、開場一定送的行、log 輪替、同 session 去重、讀舊 state
+    _clear_tool_child_entrypoint()
     root_res, root_lines = _opening_root_lines(cwd, source, config, v6 and guard)   # 首次開場提示（OverviewHub 骨架）屬守門家族
     _rotate_logs(session_id, v6)
     sibling = _dedup_sibling_session(session_id, cwd, source, root_res, root_lines, config)
@@ -310,6 +311,30 @@ def handle_session_start(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
 
 
 # ─── 前置 ────────────────────────────────────────────────────────────────────
+
+# 寫進 CLAUDE_ENV_FILE 的那一行：純賦值，Bash 每個命令前執行它，PowerShell 也照抄進環境（官方 hooks.md「PowerShell 命令中保存的變數」）
+TOOL_CHILD_ENTRYPOINT_LINE = "export CLAUDE_CODE_ENTRYPOINT="
+
+
+def _clear_tool_child_entrypoint() -> None:
+    """AI 用 Bash／PowerShell 工具跑的 `claude -p` 要記成無頭 session（sdk-cli）。
+    Claude Code 把自己的入口（例 claude-vscode）傳給工具子行程，子行程裡的 claude 照抄，逐字稿就被標成互動
+    session：擠進 VS Code／桌面版的 session 清單，收尾閘也當成有人能答。在 CLAUDE_ENV_FILE 放一行把它清空，
+    子行程的 claude 就照自己的跑法定入口（-p → sdk-cli，互動 → cli）；hook 與這場 session 本身不受影響。
+    沒有 CLAUDE_ENV_FILE（舊版、PowerShell 跑的 hook）就不做；同一個檔已有這行不重寫。"""
+    env_file = os.environ.get("CLAUDE_ENV_FILE")
+    if not env_file:
+        return
+    try:
+        path = Path(env_file)
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        if TOOL_CHILD_ENTRYPOINT_LINE in text.splitlines():
+            return
+        sep = "\n" if text and not text.endswith("\n") else ""   # 前一行沒換行就先補，不黏到別人的那行
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(sep + TOOL_CHILD_ENTRYPOINT_LINE + "\n")
+    except OSError as e:
+        _atom_debug_error("session_start:tool_child_entrypoint", e)
 
 
 def _opening_root_lines(cwd: str, source: str, config: Dict[str, Any], v6: bool) -> Tuple[Any, List[str]]:

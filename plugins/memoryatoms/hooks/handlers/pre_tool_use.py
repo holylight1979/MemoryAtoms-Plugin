@@ -260,7 +260,8 @@ def handle_pre_tool_use(input_data: Dict[str, Any], config: Dict[str, Any]) -> N
     _co_state, _co_status = read_state_status(_co_sid) if _co_sid else (None, "missing")
 
     # 根層滲透閘：根層 session 寫進根層範圍的字含已登記專案名／專案路徑 → 照 root_leak_gate.mode 提醒或擋；fail-open
-    deny_reason, root_leak_warn = check_root_leak(tool_name, tool_input, _cwd, config, _co_state, _co_sid)
+    deny_reason, root_leak_warn = check_root_leak(tool_name, tool_input, _cwd, config, _co_state, _co_sid,
+                                                  str(input_data.get("agent_id") or ""))
     if deny_reason:
         _deny(input_data, config, deny_reason)
         return

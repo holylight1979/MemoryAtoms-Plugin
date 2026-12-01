@@ -19,7 +19,6 @@ stdin JSON：{session_id, cwd, data_root, phase, started_at}（沒帶 phase＝en
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -41,7 +40,7 @@ if sys.platform == "win32":
 from lib.server_proxy import (PHASE_END, PHASE_START, PHASES, STATE_DIR_REL, SUBMIT_LOCK_WAIT_S,  # noqa: E402
                               ExcludedServer, RemoteServer, ServerProxy, _locked, _now_iso, _parse_ts,
                               session_lock_name)
-from lib.wg_platform import no_window_kwargs  # noqa: E402
+from lib.wg_platform import find_claude, no_window_kwargs  # noqa: E402
 
 RECOVER_IDLE_S = 30 * 60          # 逐字稿與 state 都這麼久沒動，才當那場已經不在（還開著只是閒著的，補了也無害：下次 Stop 心跳再標回活著）
 RECOVERED_KEY = "memory_server_recovered_at"   # state 裡記「補送過了」的鍵
@@ -58,9 +57,9 @@ def session_name(session_id: str) -> Optional[str]:
     找不到 claude、跑失敗、逾時、輸出不是 JSON、清單裡沒有這場 → None（失敗 log 一行；對不到不算失敗）。"""
     if not session_id:
         return None
-    exe = shutil.which("claude")
+    exe = find_claude()
     if not exe:
-        _log("session name skipped: claude not on PATH")
+        _log("session name skipped: claude not found (PATH, ~/.local/bin, editor extensions)")
         return None
     try:
         proc = subprocess.run([exe, "agents", "--json"], capture_output=True, timeout=NAME_TIMEOUT_S,

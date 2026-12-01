@@ -139,8 +139,8 @@ def read_cred() -> dict:
 
 def refresh_token() -> str | None:
     """token 8 小時過期，桌面版 Code 分頁不會刷新這個檔；`claude auth status` 會順手刷新。失敗回錯誤字串。"""
-    import shutil
-    exe = shutil.which("claude") or "claude"   # PATH 上的 claude（各平台安裝位置不同），找不到就交給系統報錯
+    from lib.wg_platform import find_claude
+    exe = find_claude() or "claude"   # 全系統共用的找法（PATH、~/.local/bin、編輯器擴充自帶的…）；找不到就交給系統報錯
     try:
         r = subprocess.run([exe, "auth", "status"], capture_output=True,
                            text=True, encoding="utf-8", timeout=60, creationflags=NO_WINDOW)

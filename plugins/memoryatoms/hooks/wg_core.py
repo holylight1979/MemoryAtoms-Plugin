@@ -1211,30 +1211,37 @@ def read_state_status(session_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """回 (state, status)：status ∈ {"ok", "missing", "error"}。
 
     Windows 上 tmp+replace 的瞬間、或另一支 hook 正持有檔案時，read 會拋 PermissionError／
-    sharing violation——那是「暫時讀不到」不是「檔不見了」，呼叫端不得當遺失去重建（_ensure_state 只重試、不覆蓋）。
+    sharing violation；沒拿到鎖時也可能讀到空的或半截的 JSON——那是「暫時讀不到」不是「檔不見了」：
+    這裡隔 _STATE_READ_RETRY_S 重讀，最多 _STATE_READ_RETRIES 次（hook 模式重讀前再試一次拿鎖），仍讀不到才回 "error"。
+    呼叫端拿到 "error" 不得當遺失去重建（_ensure_state 放棄這次、不覆蓋），也不該當成「state 裡沒有這筆」去判
+    （各閘拿 None 去判沒宣告、沒口令會誤報）。
     hook 模式（begin_state_rmw 之後）先拿這個 session 的鎖再讀，握到 end_state_rmw（規則 STATE_RMW_LOCKED）。
     讀到檔不在，基準記成空 state：之後寫回是「從空的建起」，跟別人同時建的照欄位合併，不當成整份換掉。
     """
     path = state_path(session_id)
     key = str(path)
-    if _RMW["on"]:
-        _rmw_lock(path)
-    if not path.exists():
-        _STATE_READ_TEXT[key] = _EMPTY_BASE
-        _STATE_READ_SIG.pop(key, None)
-        _APPLIED_BASE.pop(key, None)
-        return None, "missing"
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            sig = _sig_of(os.fstat(f.fileno()))
-            text = f.read()
-        state = json.loads(text)
-    except (json.JSONDecodeError, OSError):
-        return None, "error"
-    _STATE_READ_TEXT[key] = text
-    _STATE_READ_SIG[key] = sig
-    _APPLIED_BASE[key] = list(state.get(_PENDING_APPLIED_KEY) or []) if isinstance(state, dict) else []
-    return state, "ok"
+    for attempt in range(1 + _STATE_READ_RETRIES):
+        if attempt:
+            time.sleep(_STATE_READ_RETRY_S)
+        if _RMW["on"]:
+            _rmw_lock(path)          # 已握著直接過；上一次等到期限沒拿到，這次再試一次
+        if not path.exists():
+            _STATE_READ_TEXT[key] = _EMPTY_BASE
+            _STATE_READ_SIG.pop(key, None)
+            _APPLIED_BASE.pop(key, None)
+            return None, "missing"
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                sig = _sig_of(os.fstat(f.fileno()))
+                text = f.read()
+            state = json.loads(text)
+        except (json.JSONDecodeError, OSError):
+            continue
+        _STATE_READ_TEXT[key] = text
+        _STATE_READ_SIG[key] = sig
+        _APPLIED_BASE[key] = list(state.get(_PENDING_APPLIED_KEY) or []) if isinstance(state, dict) else []
+        return state, "ok"
+    return None, "error"
 
 
 # STATE_WRITE_SKIP_UNCHANGED：這個行程讀到的 state 原文（路徑 → 原文）；write_state 寫出來跟它一樣（只差 last_updated）就不重寫，
@@ -1244,6 +1251,8 @@ _STATE_READ_TEXT: Dict[str, str] = {}
 _STATE_READ_SIG: Dict[str, Tuple[int, int]] = {}   # 路徑 → 基準那份在磁碟上的 (mtime_ns, 大小)：寫回前先比，對不上或沒有才比全文
 _EMPTY_BASE = "{}"                                 # 讀到檔不在時的基準
 _STATE_TOUCH_AFTER_S = 300.0
+_STATE_READ_RETRIES = 3        # 檔在卻讀不到（被占用、空的或半截 JSON）再讀幾次
+_STATE_READ_RETRY_S = 0.03
 _STATE_LOCK_POLL_S = 0.01      # 鎖拿不到每 10 ms 再試
 _STATE_LOCK_WAIT_S = 2.0       # 沒給期限時最多等幾秒（hook 模式的期限由 dispatcher 給：hook 上限的一半）
 _STATE_REPLACE_RETRIES = 10    # replace 失敗（目標被別的讀者開著）的重試次數
@@ -1652,7 +1661,7 @@ _MERGE_TYPES: Tuple[Tuple[str, str], ...] = (
     ("decl_deny_counts", "version:turn"),          # 換使用者回合整組歸零
     ("anti_evasion_report", "atomic"),             # 整組換掉、欄位互相綁定：兩邊都改留磁碟那份
     ("knowledge_harvest.*", "atomic"),             # validated 不能跟 items／pending 拆開
-    ("root_write_declaration", "atomic"),          # 根層寫入宣告：reason／paths／turn_seq 綁在一起，整筆換
+    ("root_write_declarations.*", "atomic"),       # 根層寫入宣告（每個寫的人一格）：一格的 reason／paths／ts／turn_seq 綁在一起，整筆換
 )
 _ISO_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
@@ -1896,23 +1905,17 @@ def _ensure_state(
 ) -> Optional[Dict[str, Any]]:
     """Read state; if missing (SessionStart was skipped), auto-create one.
 
-    讀取失敗（檔在、但 JSON 壞或被另一支 hook 短暫鎖住）≠ 遺失：重試三次，仍失敗就**這一次
+    讀取失敗（檔在、但 JSON 壞或被另一支 hook 短暫鎖住）≠ 遺失：read_state_status 已重讀過，仍失敗就**這一次
     hook 呼叫放棄**（回 None，呼叫端 output_nothing），絕不建 fallback 覆蓋既有 state。
     多支 sub-agent 與主 session 共用同一 session_id、同時跑 PostToolUse 時最容易撞到。"""
     state, status = read_state_status(session_id)
     if status == "error":
-        for _ in range(3):
-            time.sleep(0.03)
-            state, status = read_state_status(session_id)
-            if status != "error":
-                break
-        if status == "error":
-            _atom_debug_log(
-                "ERROR",
-                i18n.t("hook.wg_core.state_unreadable_state_file", session_id=session_id[:12]),
-                config,
-            )
-            return None
+        _atom_debug_log(
+            "ERROR",
+            i18n.t("hook.wg_core.state_unreadable_state_file", session_id=session_id[:12]),
+            config,
+        )
+        return None
     if state:
         merged_into = state.get("merged_into")
         if merged_into:
