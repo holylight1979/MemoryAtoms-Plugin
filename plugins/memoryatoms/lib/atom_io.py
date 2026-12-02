@@ -474,11 +474,13 @@ def _resolve_target_impl(
         if proj_root is not None and not is_core_root(proj_root):
             return {"error":
                     f"scope=global rejected: cwd={project_cwd} is inside project root={proj_root}. "
-                    "The global layer is injected into every project and, when memory is shared, to every "
-                    "person: it only takes knowledge that still holds with this project's name removed and "
-                    "for someone else, written without project terms or paths. Otherwise use scope=shared "
-                    "(this project) or scope=personal (only about you; cross_project=true for personal "
-                    "notes across projects). Retry without project_cwd only if the content meets that bar."}
+                    "Pick the layer from the widest down: still true in another organization, another "
+                    "project and for another person -> the global layer (injected into every project; drop "
+                    "project terms and paths, then retry without project_cwd); true across this organization's "
+                    "projects but not beyond -> scope=org (when an organization layer is connected); true for "
+                    "this project only -> scope=shared; only about you -> scope=personal (cross_project=true "
+                    "for your notes across projects). If no layer fits (a one-off event, one machine's state "
+                    "at one moment, an unverified guess), write no card; split a card that mixes layers."}
 
     if scope == "global":
         # global 的物理居所（memory/，含 Failures/ 與本地樹 _local/；相容期舊址 _AIDocs/Failures/、_AIDocs/_atoms/）一律
