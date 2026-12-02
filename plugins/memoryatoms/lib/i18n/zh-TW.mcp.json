@@ -107,7 +107,7 @@
  "mcp.atom_tools.personal_pref_needs_scope": "atom_write: 這看起來是個人偏好（命中：{hits}），沒帶 scope 不會默認寫進專案共用層。請帶 scope=personal（只給你；跨專案再加 cross_project=true）或明確 scope=shared（給全專案）重送；這次沒有寫入。",
  "mcp.atom_tools.personal_pref_needs_scope_root": "atom_write: 這看起來是個人偏好（命中：{hits}），沒帶 scope 不會默認寫入。這裡是 ~/.claude（根層不收 scope=shared），請帶 scope=personal（只給你）或 scope=global（跨專案通則）重送；這次沒有寫入。",
  "mcp.atom_tools.pref_hits_sep": "、",
- "mcp.atom_tools.project_not_initialized": "scope={scope} 需要專案記憶層，但 {cwd} 還沒有（這次沒有寫入任何東西）。做法一：先初始化（只會在該專案建 .claude/memory），再重呼叫 atom_write：{cmd} 。做法二：改用 scope=global 重呼叫 atom_write，立即寫入（卡片跨專案都看得到）。",
+ "mcp.atom_tools.project_not_initialized": "scope={scope} 需要專案記憶層，但 {cwd} 還沒有（這次沒有寫入任何東西）。做法一：先初始化（只會在該專案建 .claude/memory），再重呼叫 atom_write：{cmd} 。做法二只適用於換一個專案、換一個人都還成立的知識：拿掉專案名詞與路徑後，改用 scope=global 重呼叫 atom_write（卡片每個專案都看得到）；只跟這個專案或只跟你有關的，用做法一。",
  "mcp.atom_tools.quote_dropped": "原話 quote 去不乾淨專案詞（{reason}），已丟掉不寫，卡照寫",
  "mcp.atom_tools.readhits_line": "  ReadHits: {count} (純曝光，不參與晉升)",
  "mcp.atom_tools.realm_hold": "[atom_write] {rule}: {slug} 綁 Entry {entry} → 留 core（詞庫本來判 {would}）",

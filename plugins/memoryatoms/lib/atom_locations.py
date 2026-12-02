@@ -258,6 +258,25 @@ def is_core_protected_name(name: str) -> bool:
     return nm in LOCAL_REALM_CORE_PROTECTED_EXACT or nm.startswith(LOCAL_REALM_CORE_PROTECTED_PREFIXES)
 
 
+def is_core_protected_atom(name: str, path=None, *, memory_dir: Optional[Path] = None) -> bool:
+    """退役／取代閘用：名字命中保護清單即受保護，只有住在個人層 personal/<user>/ 的卡例外（全域或專案層都算）。
+    path 相對 memory_dir、算不出再相對 GLOBAL_MEMORY_DIR 判；沒給 path 或兩個根都算不出 → 照名字判（保守）。
+    分類器、活化懲罰、遺忘篩選仍只看名字，不走這裡。"""
+    if not is_core_protected_name(name):
+        return False
+    if path is None:
+        return True
+    for root in (memory_dir, GLOBAL_MEMORY_DIR):
+        if root is None:
+            continue
+        try:
+            rel = Path(path).resolve().relative_to(Path(root).resolve())
+        except (OSError, ValueError):
+            continue
+        return not is_personal_path(rel.as_posix())
+    return True
+
+
 def classify_realm(name: str, triggers: Optional[Iterable[str]] = None,
                    extra_lexicon: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """新 atom / drift sweep 的 realm 分類器（安全預設 core，僅高信心判 local）。

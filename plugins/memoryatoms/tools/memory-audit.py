@@ -1339,7 +1339,7 @@ def delete_atom(
 
     順序固定（不可逆步驟放最後；①–④ 冪等，目標不存在視為已完成；任一步失敗即停、不搬檔）：
       ① 全部護欄：找不到拒；Confidence 讀不到拒；[固] 拒（改用 Supersedes 取代）；核心保護名拒
-         （清單沒載入也拒）；被其他 atom Related/Supersedes 引用拒
+         （個人層 personal/<user>/ 的卡除外；清單沒載入也拒）；被其他 atom Related/Supersedes 引用拒
          （掃所有層含 personal；任一檔讀不到也拒並列出）
       ② 向量 chunks 刪除
       ③ 其他 atom 的 Related 清理
@@ -1390,13 +1390,13 @@ def delete_atom(
     if confidence == "[固]":
         return _fail("guard", t("cli.memory_audit.guard_firm", name=atom_name))
     try:
-        from lib.atom_locations import core_protected_source, is_core_protected_name
+        from lib.atom_locations import core_protected_source, is_core_protected_atom
     except ImportError as e:
         return _fail("guard", f"core-protected list unavailable ({e}); refusing to retire")
     if core_protected_source() != "json":
         return _fail("guard", "core-protected list not loaded (realm-lexicon.json missing or invalid) "
                               "— refusing to retire; fix the JSON first")
-    if is_core_protected_name(atom_name):
+    if is_core_protected_atom(atom_name, atom_path, memory_dir=mem_dir):  # 個人層 personal/<user>/ 的卡不受名字保護
         return _fail("guard", f"Atom '{atom_name}' is core-protected — cannot be retired")
     refs, unreadable = _scan_references(atom_name, layers, atom_path)
     info["references"] = refs

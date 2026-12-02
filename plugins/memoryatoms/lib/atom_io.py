@@ -473,9 +473,12 @@ def _resolve_target_impl(
         proj_root = _find_project_root(project_cwd)
         if proj_root is not None and not is_core_root(proj_root):
             return {"error":
-                    f"scope=global rejected: cwd={project_cwd} is inside project root={proj_root}; "
-                    "use scope=shared/role/personal for project knowledge (omit project_cwd "
-                    "when writing cross-project knowledge from a project)"}
+                    f"scope=global rejected: cwd={project_cwd} is inside project root={proj_root}. "
+                    "The global layer is injected into every project and, when memory is shared, to every "
+                    "person: it only takes knowledge that still holds with this project's name removed and "
+                    "for someone else, written without project terms or paths. Otherwise use scope=shared "
+                    "(this project) or scope=personal (only about you; cross_project=true for personal "
+                    "notes across projects). Retry without project_cwd only if the content meets that bar."}
 
     if scope == "global":
         # global 的物理居所（memory/，含 Failures/ 與本地樹 _local/；相容期舊址 _AIDocs/Failures/、_AIDocs/_atoms/）一律
@@ -1273,10 +1276,10 @@ def check_supersedes(
     """Supersedes 寫前檢查（py 單源；js 不自算）。回錯誤文字或 None。
 
     每個目標須：在可見索引（同層 → 全域）解析得到實體檔；≠ 自身；非核心保護名
-    （is_core_protected_name：核心 atom 只能 append，不得被取代後失去注入）；
+    （is_core_protected_atom：核心 atom 只能 append，不得被取代後失去注入；個人層 personal/<user>/ 的卡除外）；
     沿目標既有 Supersedes 鏈遞迴不得回到自身（互相取代會讓兩顆都不注入＝互滅）。
     """
-    from .atom_locations import core_protected_source, is_core_protected_name
+    from .atom_locations import core_protected_source, is_core_protected_atom
     if core_protected_source() != "json":
         # 清單沒載入，判不出「非核心」；取代是破壞性（舊顆停止注入）→ 拒
         return ("supersedes: core-protected list not loaded (realm-lexicon.json missing or invalid) "
@@ -1295,11 +1298,11 @@ def check_supersedes(
         seen_targets.add(target)
         if target == self_key:
             return f"supersedes: {target!r} is the atom itself (self-reference)"
-        if is_core_protected_name(target):
-            return (f"supersedes: {target!r} is a core-protected atom — it cannot be superseded; "
-                    "append to it instead")
         path = _resolve_supersedes_target(target, index_dir=index_dir, index_root=index_root,
                                           search_roots=roots)
+        if is_core_protected_atom(target, path, memory_dir=index_dir):  # 找不到檔時照名字判
+            return (f"supersedes: {target!r} is a core-protected atom — it cannot be superseded; "
+                    "append to it instead")
         if path is None:
             return (f"supersedes: target {target!r} not found in the visible index "
                     f"(index_dir={index_dir}) — write it first or fix the name")
