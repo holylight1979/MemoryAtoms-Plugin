@@ -17,7 +17,8 @@ payload: tool_calls[]；反編譯實證支援 hookSpecificOutput.additionalConte
 import sys
 from typing import Any, Dict, List, Tuple
 
-from wg_core import _ensure_state, write_state, output_json, output_nothing, v6_enabled, coding_turn, guard_family_on
+from wg_core import (_ensure_state, write_state, output_json, output_nothing, v6_enabled, coding_turn, guard_family_on,
+                     write_paths_from_tool, _WRITE_TARGET_UNKNOWN)
 from wg_lazy_re import lazy_module
 from wg_ups_timeout import check_ups_cancelled
 import i18n  # lib/：給人看的提示走語言表
@@ -61,6 +62,28 @@ def _calls(tool_calls: Any) -> List[Tuple[str, Dict[str, Any]]]:
         c = c if isinstance(c, dict) else {}
         inp = c.get("tool_input", c.get("input"))
         out.append((str(c.get("tool_name") or c.get("name") or ""), inp if isinstance(inp, dict) else {}))
+    return out
+
+
+_READ_TOOLS = ("Read",)
+
+
+def batch_calls(tool_calls: Any, cwd: str) -> List[Dict[str, Any]]:
+    """插件點 PostToolBatch 的 tool_calls：這批每個呼叫 {name, file}。file＝Read 讀的檔（tool_input.file_path 原樣），
+    或寫到的檔（Edit／Write／NotebookEdit／MultiEdit 的路徑、Bash／PowerShell 判得出的第一個寫入目標，都照 wg_core.write_paths_from_tool）；
+    判不出、其他工具是 None。單一呼叫解析出錯只印 stderr，那筆 file 記 None。"""
+    out: List[Dict[str, Any]] = []
+    for name, inp in _calls(tool_calls):
+        file = None
+        try:
+            if name in _READ_TOOLS:
+                file = str(inp.get("file_path") or "") or None
+            else:
+                known = [p for p in write_paths_from_tool(name, inp, cwd or None) if not p.startswith(_WRITE_TARGET_UNKNOWN)]
+                file = known[0] if known else None
+        except Exception as e:  # noqa: BLE001
+            print(f"[Guardian:Degraded] PostToolBatch tool_calls: {name}: {type(e).__name__}: {e}", file=sys.stderr)
+        out.append({"name": name, "file": file})
     return out
 
 
@@ -211,7 +234,9 @@ def handle_post_tool_batch(input_data: Dict[str, Any], config: Dict[str, Any]) -
             print(i18n.t("hook.post_tool_batch.guardian_reminder_closing_type", etype=type(e).__name__, error=e), file=sys.stderr)
     # 插件這一批要附的話：每批都問，沒事的插件回 None（插件的登記表 load_config 時已讀過，這裡不多讀檔）
     plugin_lines = wg_plugins.emit("PostToolBatch", state=state, config=config, session_id=session_id,
-                                   input_data=input_data) if state else []
+                                   input_data=input_data, turn_seq=state.get("turn_seq"),
+                                   tool_calls=batch_calls(input_data.get("tool_calls"), str(input_data.get("cwd") or ""))
+                                   ) if state else []
     # 規則 UPS_CANCEL_WARN_NEXT_HOOK：這則訊息的注入被 Claude Code 逾時丟掉 → 趁回合還在跑就示警（記憶本體的訊號，守門家族關也照做）
     ups_warn, ups_user_msg = ("", "")
     if state and not sub:
@@ -241,6 +266,8 @@ def handle_post_tool_batch(input_data: Dict[str, Any], config: Dict[str, Any]) -
                 state["injected_atoms"] = merged
             if blob and not state.get("compact_reinjected_at"):
                 parts.append(blob)
+                from handlers.post_compact import emit_compact_reinjected
+                emit_compact_reinjected(state, config, session_id, atoms)
 
         # (2) 插件點 PostToolBatch 回的話（與 (1) 合流同一 additionalContext）
         parts.extend(plugin_lines)

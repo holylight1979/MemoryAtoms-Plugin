@@ -885,6 +885,8 @@ def main():
     try:
         raw_input = sys.stdin.read()
         ctx = json.loads(raw_input)
+        if ctx.get("session_id"):   # 這支 worker 寫的卡算這場的（lib/atom_io 插件點 AtomIo.written 取這個環境變數）
+            os.environ["CLAUDE_CODE_SESSION_ID"] = str(ctx["session_id"])
         result = run_user_extraction(ctx)
         sys.stdout.write(json.dumps(result, ensure_ascii=False))
     except Exception as e:

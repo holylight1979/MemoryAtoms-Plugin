@@ -19,7 +19,7 @@ import re
 import secrets
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -786,6 +786,47 @@ def _secret_value_error(file_path: Path, content: str) -> Optional[str]:
     return None
 
 
+# ─── 插件點 AtomIo.written（hooks/wg_plugins）：卡真的寫成之後通知擴充（觀測用） ───────────────────
+
+_CODE_ROOT = Path(__file__).resolve().parent.parent   # 程式碼根（hooks/、lib/ 在這下面；資料根是 CLAUDE_DIR，可能不同）
+
+# write_raw 的 op → AtomIo.written 的 action。只列「寫了一張卡」的那幾種；其餘 op（索引、稽核修補、出處回填、
+# 晉升併入 preferences、搬移時改別張卡的連結或檔頭 Scope…）是維護寫入，不報。
+# 另外叫 emit_written 的：write_atom（action＝mode）、edit_metadata（只報 MCP atom_edit_meta）、
+# atom_io_cli.retire_atom（retire）、tools/atom-move.py cmd_move（move）。
+_WRITTEN_ACTION_BY_OP = {
+    "atom_create": "create", "atom_append": "append", "atom_replace": "replace",   # MCP atom_write（atom_io_cli）
+    "atom_promote": "promote",                                                       # MCP atom_promote、照記憶伺服器回信晉升
+    "failure_create": "create", "failure_append": "append",                         # 萃取 worker 寫的踩坑卡
+    "auto_capture_draft": "create",                                                  # 萃取 worker 收尾寫的 [臨] 草稿（_drafts/auto-capture/）
+}
+
+
+def emit_written(action: str, path: Path, *, name: Optional[str] = None, scope: Optional[str] = None,
+                 session_id: Optional[str] = None, cwd: Optional[str] = None) -> None:
+    """插件點 AtomIo.written，ctx {action, name, path, scope, session_id, cwd}；卡已落檔才叫。
+    name 沒給取檔名；session_id 沒給取環境變數 CLAUDE_CODE_SESSION_ID（MCP 子行程、萃取 worker 從上游繼承）；
+    cwd 沒給取 CLAUDE_PROJECT_DIR，再退回行程 cwd。MCP spawn 的 lib 子行程沒有 hooks/ 在 sys.path，這裡補上再載 wg_plugins。
+    插件印到 stdout 的字改送 stderr（atom_io_cli 的 stdout 是給 MCP 解析的 JSON）。
+    卡已寫好：插件機制叫不起來只印 stderr 一行，不影響呼叫端的回傳。"""
+    try:
+        for sub in ("hooks", "lib"):   # wg_plugins 在 hooks/；它把 lib/ 的 extension_dirs、i18n 當頂層模組載
+            entry = str(_CODE_ROOT / sub)
+            if entry not in sys.path:
+                sys.path.append(entry)   # 排在後面：不蓋掉呼叫端已載的同名模組
+        import wg_plugins
+        with redirect_stdout(sys.stderr):
+            wg_plugins.emit("AtomIo.written", action=action, name=name or Path(path).stem, path=str(path), scope=scope,
+                            session_id=session_id or os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                            cwd=cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    except Exception as e:  # noqa: BLE001
+        try:
+            if sys.stderr:  # pythonw 下 sys.stderr 可能是 None
+                sys.stderr.write(f"[Guardian:Degraded] AtomIo.written plug point failed: {type(e).__name__}: {e}\n")
+        except (OSError, ValueError):
+            pass
+
+
 def write_raw(
     file_path: Path,
     content: str,
@@ -817,6 +858,9 @@ def write_raw(
         "audit_id": audit_id, "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "op": op, "source": source, "path": str(file_path),
     })
+    action = _WRITTEN_ACTION_BY_OP.get(op)
+    if action:
+        emit_written(action, file_path, scope=_scope_from_frontmatter(content))
     return WriteResult(ok=True, audit_id=audit_id, path=file_path)
 
 
@@ -1200,7 +1244,10 @@ def edit_metadata(
     # ── 寫 frontmatter（衍生，index 之後）；原檔有 BOM 則原樣補回 ──
     if had_bom:
         new_text = "﻿" + new_text
-    return write_raw(Path(file_path), new_text, source=source, op="meta-edit")
+    res = write_raw(Path(file_path), new_text, source=source, op="meta-edit")
+    if res.ok and source == "mcp":   # 只報 MCP atom_edit_meta；出處回填、自癒、改名留別名、組織卡掃描是維護寫入
+        emit_written("edit_meta", Path(file_path), scope=_scope_from_frontmatter(new_text))
+    return res
 
 
 # update_atom_field 已移除
@@ -1814,6 +1861,7 @@ def write_atom(
         "slug": slug, "path": str(file_path), "category": resolved.get("category"),
         "routed_to_pending": routed_to_pending, "skip_gate": skip_gate,
     })
+    emit_written(mode, file_path, scope=scope_label, cwd=project_cwd)
 
     # receipt 欄位（PostToolUse 記進 state 供收割核對）：op/atom/path/index_ok/supersedes
     return WriteResult(ok=True, audit_id=audit_id, path=file_path,

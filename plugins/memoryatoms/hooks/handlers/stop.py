@@ -83,7 +83,7 @@ from handlers._shared import (
 
 aec_ledger = lazy_module("handlers.aec_ledger")   # 殘檔帳本（守門家族）：用到才載
 from handlers.stop_output import (  # noqa: F401  搬走的名字原樣留在入口（測試與插件從這裡取）
-    ASK_HINT, _CHAIN_TAIL, _budget_released, _chain_gate, _log_waivers, _remind_logged, non_interactive_reason, output_block, output_json, output_nothing, user_released,
+    ASK_HINT, _CHAIN_TAIL, _RUN_CTX, _budget_released, _chain_gate, _log_waivers, _remind_logged, non_interactive_reason, output_block, output_json, output_nothing, user_released,
 )
 # 守門家族（同上：呼叫時才載）
 _detect_uncommitted_files = lazy_func("handlers.stop_sync", "_detect_uncommitted_files")
@@ -180,6 +180,9 @@ def handle_subagent_stop(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
     state = read_state(session_id) if session_id and agent_id else None
     if state and _fill_subagent_result(state, agent_id, input_data.get("last_assistant_message")):
         write_state(session_id, state)
+    # 通知插件（觀測用，不送行）：state 是回填後的那份；沒 session_id 或 agent_id 時是 None
+    wg_plugins.emit("SubagentStop", input_data=input_data, config=config, session_id=session_id, agent_id=agent_id,
+                    state=state)
     output_nothing()
 
 
@@ -205,10 +208,12 @@ def handle_stop(input_data: Dict[str, Any], config: Dict[str, Any]) -> None:
     _timed_out(段名) 是計時段的打點：累計過 hook 上限的 80% → 寫回 state、放行，後面的步驟這次不跑。
     步驟之間共用的材料與記號都在 run（_StopRun），由前面幾步填好、後面的閘讀。"""
     _CHAIN_TAIL.clear()
+    _RUN_CTX.clear()
     run = _open_run(input_data, config)
     if run is None:
         output_nothing()
         return
+    _RUN_CTX.update(state=run.state, config=run.config, session_id=run.session_id, turn_seq=run.turn_seq)   # 插件點 Stop.blocked 用
     try:
         _stop_steps(run)
     finally:   # 每個出口（擋、放行、超時降級）之後都看一次；這回合排進佇列的卡片事件也一起算

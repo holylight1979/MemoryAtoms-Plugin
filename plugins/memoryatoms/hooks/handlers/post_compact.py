@@ -15,6 +15,7 @@ compact_reinjected_at（規則 COMPACT_REINJECT_AT_SESSION_START）。
 組織層（接了組織層才有，atom_index 的 org／org_base，與 ups_search 同來源）。
 
 插件點 PostCompact：輸入（含 compact_summary、trigger）交給插件，state 的改動照寫回。
+插件點 SessionStart.compact_reinjected（emit_compact_reinjected）：卡真的送回對話時叫，主路與補位共用。
 """
 
 import sys
@@ -95,6 +96,17 @@ def recovery_blob(state: Dict[str, Any], config: Dict[str, Any], trigger: str = 
         i18n.t("hook.post_compact.atom_recovery_restored_compact", when=when, count=len(injected))
     )
     return header + "\n\n" + "\n\n".join(lines), injected, unresolved
+
+
+def emit_compact_reinjected(state: Dict[str, Any], config: Dict[str, Any], session_id: str, cards: List[str]) -> None:
+    """插件點 SessionStart.compact_reinjected（觀測用）：壓縮前的卡真的送回對話時叫——主路 SessionStart(compact)、
+    補位 PostToolBatch 同一個點；ctx {state, config, session_id, cards（送回的卡名）}。插件機制叫不起來只印 stderr 一行，送卡照常。"""
+    try:
+        wg_plugins.emit("SessionStart.compact_reinjected", state=state, config=config, session_id=session_id,
+                        cards=list(cards))
+    except Exception as e:  # noqa: BLE001
+        print(f"[Guardian:Degraded] SessionStart.compact_reinjected plug point failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
 
 
 def handle_post_compact(input_data: Dict[str, Any], config: Dict[str, Any]) -> None:

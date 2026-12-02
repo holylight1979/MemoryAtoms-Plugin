@@ -25,20 +25,45 @@
     插件點                 什麼時候                      ctx                                              回傳
     SessionStart             每次開場（含 resume、compact）  state config session_id input_data source         要送的行
     SessionStart.new_session 開新 session 才跑               state config session_id input_data source         要送的行
+    SessionStart.begin       開場一進來（重活之前）          config session_id input_data source               不用
+    SessionStart.compact_reinjected 壓縮前的卡真的送回對話  state config session_id cards（送回的卡名）        不用
+                             （主路 SessionStart(compact)；沒送成由 PostToolBatch 補位那次也叫）
     UserPromptSubmit         組這一句的 context             state config session_id prompt（使用者打的字）    要送的行
                                                             query（這句拿去檢索的文字） cwd
     UserPromptSubmit.intent  使用者打字的那句，判完意圖後    intent state config session_id                    要送的行
+    UserPromptSubmit.injected 本輪注入定案、state 落盤後     state config session_id cwd turn_seq（本輪序號）  不用
+                             （沒注入卡也跑，records 空）   records（本輪注入記錄，含 form_final、tokens）
+                                                            delivered（實際送出的卡名） used_tokens（送到的卡 tok 合計） limit
+                                                            prompt（使用者這句原文；排程送來的包著 harness 標籤）
     PreToolUse               工具執行前                     input_data config session_id tool_name tool_input 提示文字（有 deny 時只進 stderr）
     PreToolUse.warned        上一點的提示真的送出時         同上＋warnings                                    不用
     PostToolUse.edited       Edit／Write 改完一個檔         state config session_id tool_name file_path       不用
     PostToolUse.saved        state 落盤之後                 config session_id tool_name file_path             提示文字
     PreCompact               壓縮前                         state config session_id input_data                不用
     PostCompact              壓縮後（輸入帶 compact_summary） state config session_id input_data              不用
-    PostToolBatch            一批工具呼叫都解析完（每批都跑） state config session_id input_data              要送的行
+    PostToolBatch            一批工具呼叫都解析完（每批都跑） state config session_id input_data turn_seq      要送的行
+                                                            tool_calls（這批每個呼叫 {name, file}：file＝Read 的檔、
+                                                            寫到的檔（Edit／Write／NotebookEdit／Bash／PowerShell 判得出的第一個），否則 None）
     Stop.block_note          收尾閘要擋時，附在擋訊息尾巴   state config transcript transcript_text           文字
-    SessionEnd               session 結束                   state config session_id cwd staging_dir           不用
+    Stop.blocked             收尾閘擋下、擋訊息送出之前     state config session_id turn_seq                  不用
+                             （每道閘的擋都經這個出口）     reasons（理由清單：每個閘標記開一條、標記拿掉）
+                                                            rules（訊息裡出現的規則代號，沒有是空清單）
+    Stop.self_report         解析完 AI 自報（本輪有注入卡）  state config session_id turn_seq injected（卡名）  不用
+                                                            report（{found, used, unused}）
+                                                            attribution_source（self_report／heuristic；自報關著是空字串）
+    SubagentStart            子代理開場一進來（提早返回前）  input_data config session_id agent_id agent_type  不用
+                                                            state（讀不到是 None）
+    SubagentStop             子代理收尾（結果回填之後）     input_data config session_id agent_id state       不用
+    Subagent.injected        子代理注入紀錄登記進 state 後   state config session_id agent_id agent_type atoms 不用
+                             （Agent 工具回來、或 SubagentStart route（agent_tool｜subagent_start）
+                             補送 skill／workflow 那條）
+    SessionEnd               session 結束                   state config session_id cwd staging_dir input_data 不用
     AecReport.saved          收尾報告落檔後                 severity state config session_id                  True＝看得到，核心不用補訊號
     AecReport.unseen         Stop 補訊號前再問一次          severity report_file config session_id            True＝看得到或已告知使用者
+    AecLedger.appended       產出物帳本真的寫進新行之後     session_id entries（這次新寫進的紀錄） turn_seq   不用
+    AtomIo.written           卡真的寫成之後（lib/atom_io）   action（create／append／replace／promote／retire／ 不用
+                             MCP 寫卡工具、萃取 worker 都經它 move／edit_meta） name path scope session_id cwd
+                             （MCP 子行程也會叫：插件別往 stdout 印）
 
 回傳 None＝沒話說；list 攤平。壞掉（登記表格式錯、模組載不起來、函式丟例外）核心照跑，stderr 一行 [Guardian:Degraded]。
 沒有登記表的資料夾靜默略過（extensions/.claude-plugin/ 放的是市集檔）。

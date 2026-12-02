@@ -2,14 +2,16 @@
 handlers/post_tool_use_subagent.py — 子代理注入歸因記錄
 
 從 post_tool_use.py 拆出。做什麼：Agent／Task 工具回來時，從 tool_response.prompt 的注入標頭回推這次 spawn 注入了哪些 atom，
-連同輸出摘要記進 state["subagent_injections"]，供「注入 → 使用 → 結果」歸因。
+連同輸出摘要記進 state["subagent_injections"]，供「注入 → 使用 → 結果」歸因；登記後叫插件點 Subagent.injected（route=agent_tool）。
 誰叫它：post_tool_use.handle_post_tool_use 的 Agent／Task 分支；上限常數另有 subagent_start 取用。
 """
 
 import re
-from typing import Any, Dict
+import sys
+from typing import Any, Dict, Optional
 
 from wg_core import _now_iso
+import wg_plugins
 
 
 # 從 sub-agent prompt 的注入 header 回推 atom 清單。
@@ -37,7 +39,8 @@ def _extract_agent_output_summary(tool_response: Dict[str, Any], cap: int = _SUB
     return text[:cap]
 
 
-def _record_subagent_injection(state: Dict[str, Any], input_data: Dict[str, Any]) -> bool:
+def _record_subagent_injection(state: Dict[str, Any], input_data: Dict[str, Any],
+                               config: Optional[Dict[str, Any]] = None) -> bool:
     """記錄某次 sub-agent spawn 注入了哪些 atom + 輸出摘要。回 True 表示有寫入。
 
     無狀態回推：注入清單來自 tool_response.prompt（注入後完整 prompt）的 blob marker；
@@ -70,4 +73,12 @@ def _record_subagent_injection(state: Dict[str, Any], input_data: Dict[str, Any]
     injections.append(rec)
     if len(injections) > _SUBAGENT_INJ_CAP:
         state["subagent_injections"] = injections[-_SUBAGENT_INJ_CAP:]
+    # 登記好了才通知插件（觀測用）；叫不起來只印 stderr，不能讓呼叫端以為沒登記而不落盤
+    try:
+        tool_input = input_data.get("tool_input") if isinstance(input_data.get("tool_input"), dict) else {}
+        wg_plugins.emit("Subagent.injected", state=state, config=config, session_id=str(input_data.get("session_id") or ""),
+                        agent_id=rec["agent_id"], agent_type=rec["agent_type"] or str(tool_input.get("subagent_type") or ""),
+                        atoms=list(atoms), route="agent_tool")
+    except Exception as e:  # noqa: BLE001
+        print(f"[Guardian:Degraded] Subagent.injected plug point failed: {type(e).__name__}: {e}", file=sys.stderr)
     return True

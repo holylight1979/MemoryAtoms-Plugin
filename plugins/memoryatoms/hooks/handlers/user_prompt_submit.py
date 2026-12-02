@@ -30,7 +30,7 @@ from wg_core import (
     _ensure_state, _estimate_tokens, _now_iso, write_state,
     output_json, output_nothing, cap_hook_output, append_guard_log,
     _atom_debug_log, _atom_debug_error, WORKFLOW_DIR, v6_enabled, coding_turn, tech_cards_full,
-    inherit_short_prompt_budget,
+    inherit_short_prompt_budget, TURN_BUDGET_LIMIT,
     DEFAULTS as CORE_DEFAULTS,  # config 缺鍵時的預設只認 wg_core 那一份
 )
 import i18n  # lib/（wg_core 已放進 sys.path）：給人看的提示走語言表
@@ -48,7 +48,7 @@ from wg_atoms_selfreport import (enabled as selfreport_enabled, instruction as s
 from handlers.ups_gates import run_pre_gates
 from handlers.ups_context import build_context
 from handlers.ups_search import INJECT_GUARD_LOG, collect_matched_atoms, retrieval_query
-from handlers.ups_inject import assemble_injection, reconcile_injection_after_trim
+from handlers.ups_inject import NOT_DELIVERED_FORMS, assemble_injection, reconcile_injection_after_trim
 import wg_hook_timing as _hook_timing
 import wg_plugins
 from wg_ups_timeout import check_ups_cancelled
@@ -338,6 +338,8 @@ def handle_user_prompt_submit(
     _hook_lap("收尾提示")
     if lines:
         lines = _truncate_context_by_activation(lines, budget_total, atom_source_dirs, config)
+    # 結算會 pop 掉待結算資料、就地寫 form_final：先留住本輪注入記錄（同 injection_log 那幾筆），落盤後給插件點
+    turn_records = list((state.get("_turn_inject_pending") or {}).get("records") or [])
     delivered = reconcile_injection_after_trim(session_id, state, config, lines)
     if _hook_degraded():
         lines.append(_hook_timing.degrade_note())             # 裁切之後才加：這一行不能被預算裁掉
@@ -359,6 +361,15 @@ def handle_user_prompt_submit(
     state["wisdom_retry_turn_base"] = int(state.get("wisdom_retry_count", 0) or 0)
 
     write_state(session_id, state)
+    # 本輪注入定案、落盤之後通知插件（觀測用，不送行；沒注入卡也通知，records 空）。turn_seq 已 +1＝本輪序號，
+    # 同 injection_log 記錄裡的 turn_seq；used_tokens 只加最終送到的卡（裁切丟掉、塞不下、補位關掉沒送的不算）；
+    # prompt＝這句原文（排程送來的已由 mark_scheduled 包成 harness 區塊）
+    wg_plugins.emit("UserPromptSubmit.injected", state=state, config=config, session_id=session_id, prompt=prompt,
+                    cwd=str(input_data.get("cwd") or (state.get("session") or {}).get("cwd") or ""),
+                    turn_seq=int(state["turn_seq"]), records=turn_records, delivered=delivered,
+                    used_tokens=sum(int(r.get("tokens") or 0) for r in turn_records
+                                    if (r.get("form_final") or r.get("form")) not in NOT_DELIVERED_FORMS),
+                    limit=TURN_BUDGET_LIMIT)
 
     # atom-debug summary
     if (config or {}).get("atom_debug", False):

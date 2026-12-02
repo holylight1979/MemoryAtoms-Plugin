@@ -261,7 +261,8 @@ function spawnAtomCli(action, payload) {
         {
           cwd: CODE_DIR,   // -m 從 cwd 載 lib：程式碼根（資料位置由 payload 與 py 端自己決定）
           windowsHide: true,
-          env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+          // CLAUDE_PROJECT_DIR：這場的專案目錄（子行程 cwd 是程式碼根）；寫卡插件點 AtomIo.written 的 cwd 取它
+          env: { ...process.env, PYTHONIOENCODING: "utf-8", CLAUDE_PROJECT_DIR: process.env.CLAUDE_PROJECT_DIR || process.cwd() },
         }
       );
     } catch (e) {

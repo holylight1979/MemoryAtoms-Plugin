@@ -55,7 +55,7 @@ from lib.atom_index_json import (  # noqa: E402
 from lib.atom_access import (  # noqa: E402
     move_atom_pair, access_sidecar_path, prune_empty_parents,
 )
-from lib.atom_io import write_raw, edit_metadata, _audit_log, _gen_audit_id, same_user  # noqa: E402
+from lib.atom_io import write_raw, edit_metadata, emit_written, _audit_log, _gen_audit_id, same_user  # noqa: E402
 from lib.identity import current_user  # noqa: E402
 from lib.realm_gate import check_global_write  # noqa: E402
 from lib.sensitive_gate import SECRET_DIR_NAME  # noqa: E402
@@ -515,6 +515,7 @@ def cmd_move(args):
 
     _audit("atom_move", slug=slug, from_path=str(src_md), to_path=new_rel,
            same_root=same_root, scope=new_scope, sidecar_moved=sidecar_moved)
+    emit_written("move", dst_md, scope=new_scope)   # 插件點 AtomIo.written：實體檔與索引都搬好了
 
     warnings = reconcile_inbound_refs(slug, dst_index, dry_run=False) if not same_root else []
 

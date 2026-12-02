@@ -1171,7 +1171,8 @@ function spawnEditMetadata(filePath, fields) {
         {
           cwd: CODE_DIR,   // -c 的 `from lib...` 從 cwd 載：程式碼根
           windowsHide: true,
-          env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+          // CLAUDE_PROJECT_DIR：這場的專案目錄（子行程 cwd 是程式碼根）；寫卡插件點 AtomIo.written 的 cwd 取它
+          env: { ...process.env, PYTHONIOENCODING: "utf-8", CLAUDE_PROJECT_DIR: process.env.CLAUDE_PROJECT_DIR || process.cwd() },
         }
       );
     } catch (e) {

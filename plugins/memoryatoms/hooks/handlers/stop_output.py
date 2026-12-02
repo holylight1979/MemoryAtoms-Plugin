@@ -1,4 +1,5 @@
 """stop_output.py — 收尾的出口與共用句：輸出 JSON／放行／擋的三個出口（會把連鎖斷路器要給使用者看的尾巴一併帶上）、連鎖斷路器的接線、提醒只留帳的記法、共用擋次擋滿放行的告知、要問使用者的固定句。
+擋的出口（output_block）是每道閘擋下的匯合點：送出之前叫插件點 Stop.blocked。
 由 handlers/stop.py 以及 stop_equivalence 叫用；本檔不 import 入口檔。
 """
 
@@ -18,6 +19,10 @@ _overview = lazy_module("wg_overview")   # 提醒帳（守門家族）：擋滿�
 # 連鎖斷路器在收尾時不擋、要給使用者看的一段（使用者答了三選一的結果、還在等答的提醒），以及共用擋次擋滿放行的告知：
 # 這次收尾的每個出口都帶上
 _CHAIN_TAIL: List[str] = []
+# 這次收尾的 state／config／session_id／turn_seq：handlers/stop.handle_stop 開場後登記，擋的出口帶給插件點 Stop.blocked
+_RUN_CTX: Dict[str, Any] = {}
+_GATE_TAG_RE = re.compile(r"^\[(?:Guardian:[^\]]*|Workflow Guardian)\]\s*")
+_RULE_CODE_RE = re.compile(r"(?<![A-Z0-9_])[A-Z][A-Z0-9_]{2,}(?![A-Z0-9_])")
 
 
 def output_json(data: Dict[str, Any]) -> None:
@@ -33,7 +38,36 @@ def output_nothing() -> None:
 
 
 def output_block(reason: str) -> None:
+    _emit_blocked(reason)
     output_json({"decision": "block", "reason": "\n".join([reason, *_CHAIN_TAIL])})
+
+
+def blocked_reasons(reason: str) -> List[str]:
+    """擋訊息 → 給人看的理由清單：每個閘標記（[Guardian:…]／[Workflow Guardian]）開一條、標記拿掉，後面沒標記的行併進同一條；空行略過。"""
+    out: List[str] = []
+    for line in str(reason or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        body = _GATE_TAG_RE.sub("", line)
+        if body != line or not out:
+            out.append(body)
+        else:
+            out[-1] = f"{out[-1]}\n{body}" if out[-1] else body
+    return [r for r in out if r]
+
+
+def _emit_blocked(reason: str) -> None:
+    """插件點 Stop.blocked（觀測用）：ctx {state, config, session_id, turn_seq, reasons, rules}；rules＝擋訊息裡出現的規則代號
+    （wg_release_rules.RULES 有的，保序去重；沒有就空清單）。插件機制叫不起來只印 stderr 一行，照擋。"""
+    try:
+        import wg_plugins
+        from wg_release_rules import RULES
+        rules = list(dict.fromkeys(c for c in _RULE_CODE_RE.findall(str(reason or "")) if c in RULES))
+        ctx = {"state": None, "config": {}, "session_id": "", "turn_seq": None, **_RUN_CTX}
+        wg_plugins.emit("Stop.blocked", **ctx, reasons=blocked_reasons(reason), rules=rules)
+    except Exception as e:  # noqa: BLE001
+        print(f"[Guardian:Degraded] Stop.blocked plug point failed: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def _unmark(book: Any, key: str, prev: Any) -> None:

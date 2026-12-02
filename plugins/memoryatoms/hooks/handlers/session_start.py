@@ -245,6 +245,8 @@ def handle_session_start(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
     source = input_data.get("source", "startup")
     v6 = v6_enabled(config)     # 關＝只送 9e476fd0 就有的開場注入與提示
     guard = guard_family_on(config)   # 關（插件版）＝不拍 git 快照（殘檔帳本用，收尾檢核不出廠）
+    # 一進來就通知插件（觀測用，不送行）：後面哪一段超時降級或出錯，外面也知道這場開了
+    wg_plugins.emit("SessionStart.begin", config=config, session_id=session_id, input_data=input_data, source=source)
 
     # ── 前置：工具子行程的入口、開場一定送的行、log 輪替、同 session 去重、讀舊 state
     _clear_tool_child_entrypoint()
@@ -272,7 +274,7 @@ def handle_session_start(input_data: Dict[str, Any], config: Dict[str, Any]) -> 
             input_data, config, session_id, cwd, source, root_res, root_lines, existing, root_rebuilt, sibling)
 
     # ── 開場主段收尾：兩條路匯合
-    _reinject_compact_cards(lines, state, compact_blob, compact_sent, compact_unresolved)
+    _reinject_compact_cards(lines, state, config, session_id, compact_blob, compact_sent, compact_unresolved)
     resume_note = _resume_cache_note(input_data, source)   # 規則 RESUME_CACHE_REWRITE_NOTE：降級提早送出時也在 additionalContext 裡
     if resume_note:
         lines.append(resume_note)
@@ -803,10 +805,11 @@ def _project_hook_lines(lines: List[str], project_root: Optional[Path], cwd: str
 # ─── 兩條路匯合後 ────────────────────────────────────────────────────────────
 
 
-def _reinject_compact_cards(lines: List[str], state: Dict[str, Any], compact_blob: str, compact_sent: List[str],
-                            compact_unresolved: List[str]) -> None:
+def _reinject_compact_cards(lines: List[str], state: Dict[str, Any], config: Dict[str, Any], session_id: str,
+                            compact_blob: str, compact_sent: List[str], compact_unresolved: List[str]) -> None:
     """規則 COMPACT_REINJECT_AT_SESSION_START：壓縮前已注入的卡內文送回來；送出的卡算回已注入（使用偵測、效用歸因接得上），
-    記號讓 PostCompact 不暫存、PostToolBatch 不重送。新開場那條中途降級退出就到不了這裡、沒有記號，照舊由 PostToolBatch 補位。"""
+    記號讓 PostCompact 不暫存、PostToolBatch 不重送。新開場那條中途降級退出就到不了這裡、沒有記號，照舊由 PostToolBatch 補位。
+    記好之後叫插件點 SessionStart.compact_reinjected。"""
     if not compact_blob:
         return
     lines.append(compact_blob)
@@ -814,6 +817,8 @@ def _reinject_compact_cards(lines: List[str], state: Dict[str, Any], compact_blo
     state["injected_atoms"] = list(dict.fromkeys((state.get("injected_atoms") or []) + compact_sent))
     if compact_unresolved:   # 索引查不到的卡留痕，不靜默少送
         state["pending_reinjection_unresolved"] = compact_unresolved
+    from handlers.post_compact import emit_compact_reinjected
+    emit_compact_reinjected(state, config, session_id, compact_sent)
 
 
 def _marker_file_notices(lines: List[str], cwd: str, state: Optional[Dict[str, Any]] = None) -> None:

@@ -12,6 +12,7 @@ import i18n   # lib/：給人看的提示走語言表
 from wg_release_rules import user_turn as _user_turn, in_turn
 from wg_evasion import claims_completion, claims_outcome_done, get_current_turn_text, get_last_assistant_text, is_test_command
 import wg_atoms_selfreport as selfreport
+import wg_plugins
 
 
 _ACCESSED_FILES_CAP = 500  # accessed_files state 條目上限（超出裁最舊）
@@ -423,6 +424,11 @@ def _attribute_usefulness(
             attribution_source = "self_report" if report["found"] else "heuristic"
             stats = state.setdefault("outcome_stats", {"success": 0, "fail": 0, "unknown": 0})
             stats[attribution_source] = int(stats.get(attribution_source, 0)) + 1
+        if injected:   # 本輪有注入卡才通知插件（觀測用，不送行）；沒合格自報時 used／unused 是空清單
+            wg_plugins.emit("Stop.self_report", state=state, config=config, session_id=session_id, turn_seq=turn_seq,
+                            report={"found": bool(report.get("found")), "used": list(report.get("used") or []),
+                                    "unused": list(report.get("unused") or [])},
+                            attribution_source=attribution_source, injected=[e["name"] for e in injected])
         for entry in injected:
             name, path_str = entry["name"], entry["path"]
             if not report["found"]:

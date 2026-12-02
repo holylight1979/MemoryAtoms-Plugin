@@ -1013,6 +1013,8 @@ def main():
         # New interface: read JSON from stdin
         raw_input = sys.stdin.read()
         ctx = json.loads(raw_input)
+        if ctx.get("session_id"):   # 這支 worker 寫的卡算這場的（lib/atom_io 插件點 AtomIo.written 取這個環境變數）
+            os.environ["CLAUDE_CODE_SESSION_ID"] = str(ctx["session_id"])
         _log_worker_run("start", ctx)
         result = run_extraction(ctx)
 

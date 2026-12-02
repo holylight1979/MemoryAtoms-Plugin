@@ -63,7 +63,7 @@ from .atom_io import (
     write_atom, write_index, write_index_full, write_raw,
     append_atom_file, locate_atom, check_supersedes, WriteResult,
     _canonical_supersedes, card_body_lines, narrative_date_error, failures_ban_context_error,
-    _audit_log, _gen_audit_id, header_depends,
+    _audit_log, _gen_audit_id, header_depends, emit_written,
 )
 try:
     from . import i18n
@@ -401,6 +401,8 @@ def retire_atom(payload: dict) -> WriteResult:
         "references": list(info.get("references") or []), "dry_run": dry_run,
         "message": msg,
     })
+    if ok and not dry_run:   # 插件點 AtomIo.written：path 給卡現在的位置（移進 _distant/ 的那份）
+        emit_written("retire", Path(info.get("new_path") or loc.path), name=slug, scope=scope)
     return WriteResult(ok=ok, path=loc.path, error=None if ok else msg, extra=base_extra)
 
 

@@ -50,6 +50,9 @@ _INJECTION_LOG_CAP = 100
 _POINTER_TITLE_CAP = 80
 
 
+# 沒送到使用者那邊的 form：塞不下硬頂、最終裁切整塊丟掉、補位注入關掉被略過的 cold 卡
+NOT_DELIVERED_FORMS = frozenset({"dropped", "dropped_trim", "cold_dropped"})
+
 _INJECTION_TURNS_LOG = CLAUDE_DIR / "Logs" / "injection-turns.jsonl"
 # 每回合 cards 明細最多留幾張：一回合正常幾十張，超過只留前 N 張並記 cards_truncated（被丟掉的張數），防單行無限長
 _TURN_LOG_CARDS_CAP = 60
@@ -62,7 +65,7 @@ def _append_injection_turn_log(
     """每 turn 一行落 Logs/injection-turns.jsonl：{at, session_id, turn_seq, ok, fallback,
     skip, cold, redundant, dropped, used_tokens, limit, cards, ＋extra（最終裁切統計、輸出字元數、
     vector_only＝送出的卡裡只靠向量才找到的張數，只在設了記憶伺服器時記）}。
-    cards＝本回合每張卡 [{name, source（trigger／vector／bm25／related…）, form}]，不寫 path（不洩本機路徑）；
+    cards＝本回合每張卡 [{name, source（trigger／vector／bm25／related…）, form, tokens（估算 tok）}]，不寫 path（不洩本機路徑）；
     超過 _TURN_LOG_CARDS_CAP 張只留前面的，另記 cards_truncated＝丟掉幾張。
     以「最終送達」為準：form 看 form_final（裁切後），沒有就看 form。state 的 injection_log
     會被 cap 裁掉且 session 結束後不易聚合；這份持久紀錄供 memory-effect-report。fail-open。"""
@@ -77,7 +80,8 @@ def _append_injection_turn_log(
             f = r.get("form_final") or r.get("form")
             if f in counts:
                 counts[f] += 1
-            cards.append({"name": str(r.get("name") or ""), "source": str(r.get("source") or ""), "form": str(f or "")})
+            cards.append({"name": str(r.get("name") or ""), "source": str(r.get("source") or ""), "form": str(f or ""),
+                          "tokens": int(r.get("tokens") or 0)})
         card_extra: Dict[str, Any] = {"cards": cards[:_TURN_LOG_CARDS_CAP]}
         if len(cards) > _TURN_LOG_CARDS_CAP:
             card_extra["cards_truncated"] = len(cards) - _TURN_LOG_CARDS_CAP
@@ -345,7 +349,7 @@ def assemble_injection(
     budget_fallback_on = bool(inj_cfg.get("budget_fallback", False))
     full_seen: List[Tuple[str, set]] = []  # 本 turn 已全文注入 (name, trigger set)，同題去冗比對用
     rescue_pairs: List[Tuple[str, str]] = []  # (atom, 實注入內容) → 救援日誌 watch
-    # 本 turn 注入記錄（name/path/source/form），尾段落 state["injection_log"]。
+    # 本 turn 注入記錄（name/path/source/form/tokens），尾段落 state["injection_log"]。
     # form: ok=全文 / fallback=印象（budget_fallback 開才有） / skip=budget 一行 / cold=cold 一行（cold_lines 開才有）
     #       / dropped=塞不下硬頂；cold_dropped=補位注入關閉時被略過的 cold 卡；tech_line=不是開發這則的技術卡一行；
     #       trigger_title=被觸發詞處理表歸成常見詞的 trigger 命中卡只給一行標題
@@ -354,7 +358,8 @@ def assemble_injection(
     _atom_scopes: Dict[str, str] = (state.get("atom_index") or {}).get("scopes") or {}
     stamp = v6_enabled(config or {})          # 送出時間、只抽章節：NO_RESEND_AFTER_RESUME 的帳（寫碼守門關不記，照舊）
 
-    def _record(name_: str, path_: Path, rel_: str, source_: str, form_: str) -> None:
+    def _record(name_: str, path_: Path, rel_: str, source_: str, form_: str, tokens_: int) -> None:
+        """tokens_：這張卡這次的估算 tok（送出的就是送出那塊；dropped 是塞不下的那塊；cold_dropped 沒組區塊記 0）。"""
         rec = {
             "name": name_,
             "path": str(path_),
@@ -362,6 +367,7 @@ def assemble_injection(
             "source": source_,
             "form": form_,
             "scope": _atom_scopes.get(name_, ""),
+            "tokens": int(tokens_),
         }
         if stamp:
             rec["at"] = time.time()
@@ -396,11 +402,11 @@ def assemble_injection(
         line_ = _pointer(name_, raw_, title_, path_, tag_)
         tok_ = _estimate_tokens(line_)
         if acct["used"] + tok_ > _TURN_BUDGET_LIMIT:
-            _record(name_, path_, rel_, source_, "dropped")
+            _record(name_, path_, rel_, source_, "dropped", tok_)
             return
         atom_lines.append(line_)
         acct["used"] += tok_
-        _record(name_, path_, rel_, source_, form_)
+        _record(name_, path_, rel_, source_, form_, tok_)
         if extra_:
             inject_records[-1].update(extra_)
         _atom_debug_log("BUDGET", f"atom={name_} source={source_} decision={form_} used={acct['used']}/{_TURN_BUDGET_LIMIT}",
@@ -414,7 +420,7 @@ def assemble_injection(
         tok = _estimate_tokens(block)
         if acct["used"] + tok > _TURN_BUDGET_LIMIT:
             if final:
-                _record(name_, path_, rel_, source_, "dropped")
+                _record(name_, path_, rel_, source_, "dropped", tok)
             _atom_debug_log(
                 "BUDGET",
                 i18n.t("hook.ups_inject.atom_source_form_tokens", name_=name_, source_=source_, form_=form_, tok=tok, final='dropped' if final else 'no_fit', acct=acct['used'], _TURN_BUDGET_LIMIT=_TURN_BUDGET_LIMIT),
@@ -424,7 +430,7 @@ def assemble_injection(
         atom_lines.append(block)
         newly_injected.append(name_)
         acct["used"] += tok
-        _record(name_, path_, rel_, source_, form_)
+        _record(name_, path_, rel_, source_, form_, tok)
         if rescue_content:
             rescue_pairs.append((name_, rescue_content))
         return True
@@ -463,7 +469,7 @@ def assemble_injection(
 
         if classification == "cold":
             if not cold_lines_on:
-                _record(name, atom_path, rel_path, source, "cold_dropped")
+                _record(name, atom_path, rel_path, source, "cold_dropped", 0)
                 _atom_debug_log("BUDGET", f"atom={name} source={source} decision=cold_dropped (injection.cold_lines off)", config)
                 continue
             cold_line = format_cold_inject_line(name, raw_content, rel_path, atom_path, drop_name_echo=lean)
@@ -576,14 +582,14 @@ def assemble_injection(
             _push_seen(rname, rpath, rel_path, "related", related=True)
             continue
         if tech_dirs and is_tech_card(rpath, tech_dirs):    # related 本就低確信：技術卡這則連一行都不給
-            _record(rname, rpath, rel_path, "related", "cold_dropped")
+            _record(rname, rpath, rel_path, "related", "cold_dropped", 0)
             _atom_debug_log("BUDGET", f"atom={rname}(related) decision=cold_dropped (technical card, not a development turn)",
                             config)
             continue
         related_classification = "cold" if lean else classify_hot_cold("related")
         if related_classification == "cold":
             if not cold_lines_on:
-                _record(rname, rpath, rel_path, "related", "cold_dropped")
+                _record(rname, rpath, rel_path, "related", "cold_dropped", 0)
                 _atom_debug_log("BUDGET", f"atom={rname}(related) decision=cold_dropped (injection.cold_lines off)", config)
                 continue
             cold_line = format_cold_inject_line(rname, raw_content, rel_path, rpath, drop_name_echo=lean)

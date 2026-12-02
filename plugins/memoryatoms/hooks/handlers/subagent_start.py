@@ -9,8 +9,10 @@ SubagentStart 輸入只有 agent_id、agent_type，沒有委派提示詞；子�
 1. agent_id 已在 state 的 subagent_injections（續跑的子代理、隊友收新訊息）→ 不送。
 2. 最近一則 assistant 動作是 Agent／Task → PreToolUse 已用同一份 prompt 挑過 → 不送。
 3. 是 Skill／Workflow → 輸入欄位當任務文字，挑卡（pre_tool_use.pick_subagent_memory，預算同子代理注入）；
-   挑到就送，並在 subagent_injections 登記一筆（status async_launched＝等 SubagentStop 依 agent_id 回填結果）。
+   挑到就送，並在 subagent_injections 登記一筆（status async_launched＝等 SubagentStop 依 agent_id 回填結果），
+   登記成了再叫插件點 Subagent.injected（route=subagent_start）。
 4. 其他（拿不到任務文字）→ 不送。
+判之前先叫插件點 SubagentStart（觀測用，不送行；每個子代理開場都叫，不管後面送不送）。
 每次判定寫 Logs/guard-subagent_start.jsonl 一筆（decision 欄）。出錯由 dispatcher 接住：stderr＋atom-debug，不送。
 """
 import json
@@ -18,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from wg_core import _atom_debug_log, _now_iso, append_guard_log, output_json, output_nothing, read_state, write_state
 from transcript import parse_record  # lib/ 由 wg_core 放進 sys.path
+import wg_plugins
 
 GUARD = "subagent_start"
 AGENT_TOOLS = ("Agent", "Task")   # PreToolUse 已依同一份 prompt 挑過卡
@@ -85,6 +88,8 @@ def handle_subagent_start(input_data: Dict[str, Any], config: Dict[str, Any]) ->
     agent_type = str(input_data.get("agent_type") or "")
     log: Dict[str, Any] = {"session_id": session_id, "agent_id": agent_id, "agent_type": agent_type}
     state = read_state(session_id) if session_id else None
+    wg_plugins.emit("SubagentStart", input_data=input_data, config=config, session_id=session_id,
+                    agent_id=agent_id, agent_type=agent_type, state=state)
     registered = {r.get("agent_id") for r in (state or {}).get("subagent_injections") or [] if isinstance(r, dict)}
     if agent_id and agent_id in registered:
         return _skip("registered", log)
@@ -100,6 +105,9 @@ def handle_subagent_start(input_data: Dict[str, Any], config: Dict[str, Any]) ->
     if not atoms:
         return _skip("no_match", {**log, "text_head": text[:80]})
     recorded = _record(state, session_id, agent_id, agent_type, spawn, atoms)
+    if recorded:
+        wg_plugins.emit("Subagent.injected", state=state, config=config, session_id=session_id, agent_id=agent_id,
+                        agent_type=agent_type, atoms=list(atoms), route="subagent_start")
     append_guard_log(GUARD, {**log, "decision": "sent", "atoms": atoms, "recorded": recorded})
     _atom_debug_log("SubagentInject", f"event=SubagentStart type={agent_type or '-'} via={log['spawn_tool']} "
                                       f"injected={atoms} blob_tokens=~{len(blob) // 4} text_head={text[:60]!r}", config)

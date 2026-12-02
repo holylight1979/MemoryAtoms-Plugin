@@ -347,7 +347,8 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
     cwd = state.get("session", {}).get("cwd", "")
     staging_dir = resolve_staging_dir(cwd)
 
-    wg_plugins.emit("SessionEnd", state=state, config=config, session_id=session_id, cwd=cwd, staging_dir=staging_dir)
+    wg_plugins.emit("SessionEnd", state=state, config=config, session_id=session_id, cwd=cwd, staging_dir=staging_dir,
+                    input_data=input_data)
 
     if staging_dir.exists():
         staging_files = list(staging_dir.glob("*.md"))

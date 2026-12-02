@@ -308,7 +308,7 @@ def _note_subagent(run: _PostRun) -> None:
     # 由 SubagentStop 回填（規則 SUBAGENT_RESULT_FROM_SUBAGENT_STOP）。
     if tool_name in ("Agent", "Task"):
         try:
-            if _record_subagent_injection(state, input_data):
+            if _record_subagent_injection(state, input_data, run.config):
                 run.dirty = True
         except Exception as e:
             print(f"sub-agent inject record error: {e}", file=sys.stderr)
