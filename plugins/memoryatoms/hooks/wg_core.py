@@ -754,7 +754,7 @@ def _load_registry() -> Dict[str, Any]:
     if REGISTRY_PATH.exists():
         try:
             return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             pass
     return {"projects": {}}
 
@@ -1235,7 +1235,7 @@ def read_state_status(session_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
                 sig = _sig_of(os.fstat(f.fileno()))
                 text = f.read()
             state = json.loads(text)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             continue
         _STATE_READ_TEXT[key] = text
         _STATE_READ_SIG[key] = sig
@@ -1826,7 +1826,7 @@ def _find_active_sibling_state(
                 with open(fp, "r", encoding="utf-8") as f:
                     text = f.read()
                 candidate = json.loads(text)
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 continue
             session_info = candidate.get("session") if isinstance(candidate, dict) else None
             if not isinstance(session_info, dict):

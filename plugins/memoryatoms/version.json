@@ -1,7 +1,7 @@
 {
   "_doc": "版本標識檔。guardian＝Workflow Guardian（hooks + MCP server）版本，Dashboard 標題與 MCP serverInfo 顯示；atom_memory＝原子記憶系統版本；release_date＝此版本正式發布日；release_theme＝此版本主題一句話。程式讀者：tools/workflow-guardian-mcp/lib/paths.js（只取 guardian / atom_memory）與 tools/install.py --verify（確認本檔可讀）；文件讀者 TECH.md。",
-  "guardian": "6.9.0",
+  "guardian": "6.9.1",
   "atom_memory": "6.1",
-  "release_date": "2026-12-02",
-  "release_theme": "Ten more plugin points cover the whole session lifecycle (session begin and end, every turn's injected cards with per-card tokens and the AI's used/unused self-report, subagent start/stop and their cards, compaction re-injection, closing-gate blocks, ledger appends, card writes), so a resident program can watch the memory system work without editing core files."
+  "release_date": "2026-12-03",
+  "release_theme": "Rule files a repo tracks itself are no longer replaced by language templates at install, and the always-load contract check reads such single files directly; state and registry reads treat a non-UTF-8 tail as unreadable instead of raising; the Scope rule notes that what only holds under one machine's settings is personal."
 }
