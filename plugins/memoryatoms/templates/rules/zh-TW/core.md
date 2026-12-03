@@ -19,7 +19,7 @@
 - 使用者說「初始化原子記憶庫」或開場出現 `[Guardian:ProjectMemory]` → 照提示行給的指令跑，不自己手建目錄。
 - 寫卡目前走 atom_write MCP（會驗證、去重、建索引），不直接改卡片 .md；新卡目前以 [臨] 起跳，晉升靠使用或 append；create 必給 `domain`（清單在 `memory/_meta/taxonomy.json`），落點拿不準先 `dry_run`，分不出範疇的不寫。已記錄的事實直接引用，不寫臨時嘗試或未確認的猜測。
 - **Scope** 問「遷就專案還是遷就人」：專案的規則與決策 → `shared`；只關於這個人或這台電腦的設定 → `personal`；本人跨專案的偏好 → `personal, cross_project=true`；全組織所有專案都該知道 → `org`。
-- **Realm**（卡放哪一區）：跨專案通用 → `memory/<範疇>/`；只在 `~/.claude` 內有用 → `realm=local`。判定三問：可重用到兩個以上專案嗎？是系統規則，還是特定 app、工具、環境的事？有效期是以月計還是以週計？偏前者 → core，偏後者 → local；拿不準回 core。
+- **Realm**（卡放哪一區）：根層的卡只有兩個家——跨專案知識住 `memory/<範疇>/`，本人的住 personal。記憶系統自身的知識 → `scope=global`、`domain=cc-memory/<子題>`；開發歷程（決策、數字、經過）→ `_AIDocs/DevHistory/`，不寫卡。本地區（`realm=local`）已退場。
 - **個人隱私敏感資訊放 secret**（密碼、token、私鑰、憑證、個資、內網位址等不想公開的）：`atom_write` 帶 `secret=true`，卡裡只寫值放在哪、不寫值本身；只是一般技術知識就帶 `not_sensitive=<理由>`；判不準當敏感（藏了再搬出來容易，公開了收不回）；一張卡只有部分隱私就拆成兩張；放錯區的卡用 `atom_move` 搬。
 - **清單不進卡**：待辦、backlog、稽核結果、對照表這類會一直加項目的，正本寫 `memory/_staging/<主題>.md`，卡只留指標；卡片整顆注入且有預算，長清單會被截斷。卡被預算擋下時先分辨是結論還是清單：結論就壓縮，清單就換形狀，不靠刪既有內容換空間。
 - Failures 卡（踩坑紀錄）寫禁令時，同行或下一行寫「情境：」說明何時適用、何時不適用。

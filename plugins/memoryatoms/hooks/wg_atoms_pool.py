@@ -334,8 +334,8 @@ def build_candidate_pool(
     roles = list(roles or [])
     if global_atoms is None:
         global_atoms = parse_memory_index(MEMORY_DIR)
-    # 本地卡想不起來的地方（不在資料根底下、也不在記憶系統原始碼樹裡：wg_core.local_cards_recalled_at）
-    # 濾掉 local-realm atom，跨專案 local 例外保留；is_local_realm_path 為 None（lib import 失敗）→ 不過濾（fail-open 全注入）。
+    # 本地區已退場、不收新卡；還沒搬走的舊本地卡照舊只在開發記憶系統的地方想起（不在資料根底下、也不在記憶系統原始碼樹裡：
+    # wg_core.local_cards_recalled_at → 濾掉），沒有舊本地卡的機器這段什麼都不濾；is_local_realm_path 為 None（lib import 失敗）→ 不過濾（fail-open 全注入）。
     if is_local_realm_path is not None and not local_cards_recalled_at(cwd):
         global_atoms = [
             (n, p, t) for (n, p, t) in global_atoms

@@ -48,10 +48,11 @@ _HARVEST_SOURCES = (
 # items 欄位契約（與 harvest.js validateItems 同一份規則；Python 端自驗，不信 Node 端已擋）
 _ITEM_SOURCES = ("correction", "mechanism", "external_fact", "decision", "atom_fix", "atom_retire")
 _ITEM_ACTIONS = ("created", "appended", "replaced", "superseded", "retired", "skip")
-# 萃取路由（與 harvest.js ROUTES 同一份）：皆選填；part_doc 必帶 part；candidate_global 不得帶專案名（先 scrub）
-_ITEM_ROUTES = ("part_doc", "global", "org", "local", SHARED_DIR_NAME, "candidate_global", PERSONAL_DIR_NAME)
+# 萃取路由（與 harvest.js ROUTES 同一份）：皆選填；part_doc 必帶 part；candidate_global 不得帶專案名（先 scrub）。
+# 本地區已退場，沒有 local 路由：記憶系統自身的知識走 global（domain=cc-memory/<子題>）
+_ITEM_ROUTES = ("part_doc", "global", "org", SHARED_DIR_NAME, "candidate_global", PERSONAL_DIR_NAME)
 # 宣告的 route 對應卡該落的層（part_doc 的卡落哪層不由 route 決定，不比）；沒帶 route 改比 item 的 scope 欄
-_ROUTE_LAYER = {"global": "global", "org": "org", "local": "local", "shared": "shared",
+_ROUTE_LAYER = {"global": "global", "org": "org", "shared": "shared",
                 "candidate_global": "shared", "personal": "personal"}
 _LAYER_CHECKED_ACTIONS = ("created", "appended", "replaced")
 
@@ -308,7 +309,7 @@ def receipt_layer(path: Any, org_root: Optional[Path]) -> Optional[str]:
     return "shared"
 
 
-# 宣告層與實際層不同字但算相符：(宣告, 實際)。global 的卡帶 realm=local 落 _local/ 是同一層的子區（只在 ~/.claude 內用）。
+# 宣告層與實際層不同字但算相符：(宣告, 實際)。append 到還沒搬走的舊本地卡（_local/）時宣告 global 算相符：那是 global 的舊子區。
 _LAYER_COMPATIBLE = {("global", "local")}
 
 
@@ -787,13 +788,13 @@ def note_owed(state: Dict[str, Any], sid: str) -> int:
 
 
 def harvest_block_message(cwd: str = "") -> str:
-    """cwd：session 的工作目錄；本地卡想得起來的地方（資料根底下或記憶系統原始碼樹裡）才附「記憶系統開發面 → realm=local」那句。
+    """cwd：session 的工作目錄；開發記憶系統的地方（資料根底下或記憶系統原始碼樹裡）才附「記憶系統開發面 → global＋cc-memory、開發歷程 → DevHistory」那句。
     追蹤項只說「填進收尾檢核 k 欄」：k 欄不寫追蹤帳本、也不另寫病灶文件。"""
     tracking = i18n.t("hook.wg_harvest.fill_tracking_items_into")
     src = "\n".join(f"  {s}" for s in _HARVEST_SOURCES)
     return (
         i18n.t("hook.wg_harvest.guardian_knowledgeharvest_declaring_done") + src + i18n.t("hook.wg_harvest.ncriteria_write_only_what")
-        + (i18n.t("hook.wg_harvest.memory_system_development_realm") if local_cards_recalled_at(cwd) else "")   # 只在開發記憶系統的地方有意義（寫進本地的卡要在同一處想得起來）
+        + (i18n.t("hook.wg_harvest.memory_system_development_realm") if local_cards_recalled_at(cwd) else "")   # 只在開發記憶系統的地方有意義
         + i18n.t("hook.wg_harvest.do_write_one_off")
         + tracking +
         i18n.t("hook.wg_harvest.if_nothing_report_still")

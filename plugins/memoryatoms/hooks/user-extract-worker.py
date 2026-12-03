@@ -57,7 +57,7 @@ from lib.ollama_extract_core import (
     DECISION_MIN_CONF, DECISION_REVIEW_CONF,
     decision_prompt, parse_decision_response, decision_slug,
 )
-from lib.atom_io import auto_local_enabled, write_atom
+from lib.atom_io import write_atom
 from lib.memory_layout import assert_memory_path_allowed, pending_dir
 from lib.transcript import last_assistant_text
 from wg_evasion import evaluate_session
@@ -298,7 +298,6 @@ def project_rule_signal(statement: str, slug: str, triggers: List[str], cwd: str
     return {"verdict": "none", "why": i18n.t("hook.user_extract_worker.personal_preference_no_project"), "hits": []}
 
 
-REJECT_REALM_OFF = "realm OFF"            # 自動歸本地開著、詞表卻沒載入
 REJECT_CATEGORY = "category REJECT"       # 全域卡分不出範疇（詞庫沒中、LLM 不確定）
 REJECT_CATEGORY_ERROR = "category ERROR"  # 分類器本身出錯
 
@@ -307,27 +306,14 @@ def classify_write_target(write_scope: str, slug: str, triggers: List[str], stat
                           config: Dict[str, Any]) -> Dict[str, Any]:
     """程式寫手寫卡前的範疇閘（lib/atom_io.write_atom 永不自動分類：scope=global／shared 的 create 要呼叫端給 domain）。
     決策萃取寫卡（_write_atom_via_mcp）與記憶伺服器客端照做候選卡（lib/server_proxy）共用這一支。只判不寫。
-    回 {scope, realm, domain, reject, reason}：
-      global：自動歸本地（realm.auto_migrate）開著，先照詞表判 local（core 全專案注入／local 只在 ~/.claude 注入；
-        MCP 寫入鏈在 js 端會自動分，hook 寫入鏈寫前就分才與 MCP 對齊，安全預設 core），詞表沒載入 → reject REJECT_REALM_OFF；
-        沒歸本地就判核心範疇（詞庫 → 本地 LLM，lib.atom_locations.classify_category），分不出 → reject
-        REJECT_CATEGORY／REJECT_CATEGORY_ERROR（不落 Else）。
+    回 {scope, domain, reject, reason}：
+      global：判核心範疇（詞庫 → 本地 LLM，lib.atom_locations.classify_category），分不出 → reject
+        REJECT_CATEGORY／REJECT_CATEGORY_ERROR（不落 Else）。本地區（realm=local）已退場，不判、不落。
       shared：判 shared/<Lv1>/ 範疇，分不出就 scope 改 personal、reason 寫原因（不丟知識、不拒寫；
         專案規則只是暫時掛在本人名下，存量分流時再搬）。
       其餘 scope 原樣回，不分類。"""
-    out: Dict[str, Any] = {"scope": write_scope, "realm": None, "domain": None, "reject": None, "reason": ""}
-    if write_scope == "global" and auto_local_enabled(config):   # 自動歸本地關著：不分、詞表缺也不擋，走下面的核心範疇
-        try:
-            from lib.atom_locations import classify_realm
-            rc = classify_realm(slug, triggers)
-            if rc.get("realm") == "disabled":
-                out["reject"] = REJECT_REALM_OFF
-                return out
-            if rc.get("realm") == "local" and rc.get("domain") and not rc.get("protected"):
-                out["realm"], out["domain"] = "local", rc["domain"]
-        except Exception as e:  # noqa: BLE001 — 分不出就走 core（原行為）
-            _atom_debug_error("user-extract:classify_realm", e)
-    if write_scope == "global" and out["realm"] is None:
+    out: Dict[str, Any] = {"scope": write_scope, "domain": None, "reject": None, "reason": ""}
+    if write_scope == "global":
         try:
             from lib.atom_locations import classify_category
             cls = classify_category(slug, triggers, layer="core", excerpt=statement, config=config)
@@ -358,7 +344,7 @@ def _write_atom_via_mcp(
     """Write atom via funnel write_atom (lib/atom_io).
 
     走 funnel — 自動產生 audit log + 統一 atomic write 行為。
-    Returns 'wrote' | 'deduped' | 'failed'.
+    Returns 'wrote' | 'deduped' | 'rejected' | 'blocked'（自動寫卡閘擋下：專案沒有記憶層、觸發詞全是日常字或別張卡名）| 'failed'.
     """
     statement = l2_result.get("statement", "")
     scope = l2_result.get("scope", "personal")
@@ -400,6 +386,14 @@ def _write_atom_via_mcp(
             append_guard_log("scope_hint", {"event": "hint", "rule": "PROJECT_RULE_WORDS_ARE_HINTS", "session_id": session_id,
                                             "slug": slug, "hits": sig["hits"], "statement": statement[:120]})
 
+    # 自動寫卡閘的落點層（lib/auto_write_gate）先問：專案沒有記憶層就不定位、不分類、不寫（定位會沿路建資料夾，分類可能叫模型）。
+    # write_atom 自己也會判；這裡先判是為了不在使用者的專案裡留下空資料夾。
+    from lib.auto_write_gate import LAYER_NONE, auto_write_layer, no_layer_line
+    layer_kind, layer_root = auto_write_layer(cwd)
+    if write_scope != "global" and layer_kind == LAYER_NONE:
+        print(no_layer_line("hook:user-extract", layer_root or cwd), file=sys.stderr)
+        return "blocked"
+
     # 去重預檢：用 funnel 的正規定位（locate_atom）找既有檔。核心層 atom 住
     # memory/<範疇>/[Lv2]/，自算扁平路徑永遠 miss、去重形同死碼。
     pre_path = None
@@ -426,9 +420,6 @@ def _write_atom_via_mcp(
 
     # 範疇寫入閘（判法與各態在 classify_write_target）：分不出 → 拒寫，候選改進 _pending.candidates.md＋stderr 浮訊號
     target = classify_write_target(write_scope, slug, triggers, statement, config)
-    if target["reject"] == REJECT_REALM_OFF:   # 詞表沒載入：判不出就不落卡，候選留在候選檔（開場紅字已講怎麼補）
-        _write_pending_candidate(l2_result, candidate, user, cwd, prefix=f"[{REJECT_REALM_OFF}]")
-        return "rejected"
     if target["reject"]:
         tag = "ERROR" if target["reject"] == REJECT_CATEGORY_ERROR else "REJECT"
         print(f"[category] {tag} user-extract '{slug}': {target['reason']}",
@@ -439,7 +430,7 @@ def _write_atom_via_mcp(
     if target["scope"] != write_scope:
         print(f"[category] shared→personal fallback user-extract '{slug}': {target['reason']}",
               file=sys.stderr)
-    write_scope, realm, domain = target["scope"], target["realm"], target["domain"]
+    write_scope, domain = target["scope"], target["domain"]
 
     # 來源：Source 指到 session（turn_id 非 transcript uuid，故只記 session＋日期）；
     # Quote 存使用者原話（消毒單行 ≤200 字），transcript 清掉後仍回得出原句。
@@ -470,7 +461,6 @@ def _write_atom_via_mcp(
             source="hook:user-extract",
             author=user,  # 提出此規則的使用者；來源標記走知識段的 <!-- src: turn --> 與 audit source
             domain=domain,
-            realm=realm,
             provenance=provenance,
             quote=quote_line,
         )
@@ -488,6 +478,8 @@ def _write_atom_via_mcp(
     if (getattr(result, "extra", None) or {}).get("blocked") == "sensitive":   # 背景沒人判隱私：知識落根層待審，不丟
         from lib.atom_io import write_sensitive_pending
         return "rejected" if write_sensitive_pending(slug, knowledge_lines) else "failed"
+    if (getattr(result, "extra", None) or {}).get("blocked") in ("no_project_memory", "auto_triggers"):
+        return "blocked"   # 自動寫卡閘（lib/auto_write_gate）擋下：stderr 已印一行；不算寫入失敗、不落候選檔
     _atom_debug_error("user-extract:_write_atom", Exception(err))
     return "failed"
 

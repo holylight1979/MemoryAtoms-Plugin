@@ -11,10 +11,11 @@ const HARVEST_REJECTED_TAG = "[Guardian:HarvestRejected] ";   // 拒收訊息的
 const SOURCES = ["correction", "mechanism", "external_fact", "decision", "atom_fix", "atom_retire"];
 const ACTIONS = ["created", "appended", "replaced", "superseded", "retired", "skip"];
 const WRITE_ACTIONS = new Set(["created", "appended", "replaced", "superseded"]);
-// 萃取路由：part_doc=有部位→該部位病灶文件＋卡一行指標；global=去專案細節後跨專案；org=全公司；
-// local=只在記憶系統；shared=專案；candidate_global=realm 拒後先落 shared 標「候選全域」；personal=只給本人。皆選填。
+// 萃取路由：part_doc=有部位→該部位病灶文件＋卡一行指標；global=去專案細節後跨專案（記憶系統自身的知識也走這條，
+// domain=cc-memory/<子題>；本地區已退場、沒有 local 路由）；org=全公司；shared=專案；candidate_global=realm 拒後先落 shared 標「候選全域」；
+// personal=只給本人。皆選填。
 const { v6Enabled } = require("./paths");
-const ROUTES = ["part_doc", "global", "org", "local", "shared", "candidate_global", "personal"];
+const ROUTES = ["part_doc", "global", "org", "shared", "candidate_global", "personal"];
 
 /** 逐 item 驗必填；回錯誤字串陣列（空＝合格）。 */
 function validateItems(items) {

@@ -1328,6 +1328,7 @@ def _remove_index_entries(mem_dir: Path, atom_name: str, atom_path: Path,
 def delete_atom(
     atom_name: str, layer: str = "global", purge: bool = False, dry_run: bool = False,
     *, project_dir: Optional[Path] = None, reason: str = "", atom_path: Optional[Path] = None,
+    confirm_core: bool = False,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """退役 atom（移入 _distant/；purge=True 永久刪）。回 (ok, msg, info)。
 
@@ -1338,8 +1339,9 @@ def delete_atom(
     落在該層根之下（global 層根 = atom_search_roots()；project 層根 = project_dir），不符即拒。
 
     順序固定（不可逆步驟放最後；①–④ 冪等，目標不存在視為已完成；任一步失敗即停、不搬檔）：
-      ① 全部護欄：找不到拒；Confidence 讀不到拒；[固] 拒（改用 Supersedes 取代）；核心保護名拒
-         （個人層 personal/<user>/ 的卡除外；清單沒載入也拒）；被其他 atom Related/Supersedes 引用拒
+      ① 全部護欄：找不到拒；Confidence 讀不到拒；[固] 拒（改用 Supersedes 取代）；根層核心卡
+         （layer=global、核心保護名、不在 personal/<user>/）沒帶 confirm_core 拒——個人層、專案層、公司層的卡不看名字；
+         清單沒載入一律拒；confirm_core 只由 atom_retire 明帶，自動流程不帶；被其他 atom Related/Supersedes 引用拒
          （掃所有層含 personal；任一檔讀不到也拒並列出）
       ② 向量 chunks 刪除
       ③ 其他 atom 的 Related 清理
@@ -1396,8 +1398,10 @@ def delete_atom(
     if core_protected_source() != "json":
         return _fail("guard", "core-protected list not loaded (realm-lexicon.json missing or invalid) "
                               "— refusing to retire; fix the JSON first")
-    if is_core_protected_atom(atom_name, atom_path, memory_dir=mem_dir):  # 個人層 personal/<user>/ 的卡不受名字保護
-        return _fail("guard", f"Atom '{atom_name}' is core-protected — cannot be retired")
+    # 核心保護只管根層全域層、不在個人層的卡；專案層、公司層（layer=project）的卡名字再像核心規則也歸該層自己決定
+    core = layer == "global" and is_core_protected_atom(atom_name, atom_path, memory_dir=mem_dir)
+    if core and not confirm_core:
+        return _fail("guard", t("cli.memory_audit.guard_core", name=atom_name))
     refs, unreadable = _scan_references(atom_name, layers, atom_path)
     info["references"] = refs
     if unreadable:
@@ -1469,7 +1473,8 @@ def delete_atom(
                    else "  Incremental re-index: service not available (skipped)")
 
     _write_audit_entry({"action": mode, "atom": atom_name, "layer": layer,
-                        "reason": reason, "old_path": info["old_path"], "new_path": info["new_path"]})
+                        "reason": reason, "old_path": info["old_path"], "new_path": info["new_path"],
+                        **({"confirm_core": True} if core else {})})
     actions.append("  Audit log entry written")
     return True, "\n".join(actions), info
 

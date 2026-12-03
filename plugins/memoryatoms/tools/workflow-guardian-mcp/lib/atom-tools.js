@@ -317,7 +317,7 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
   // Realm gate：專案專屬內容不得落 global——所有 mode（create/append/replace）都跑，
   // 且**不受 skip_gate 影響**（skip_gate 只跳品質/去重閘）。裁決在 py lib/realm_gate.py
   // 單源（專名從 cwd 的專案 root 機械化推導）；缺 project_cwd 時退用本 MCP 進程 cwd
-  // （Claude Code 以 session cwd 啟動 stdio server）。cwd∈~/.claude → py 端不啟動。
+  // （Claude Code 以 session cwd 啟動 stdio server）。cwd∈~/.claude → 沒有目前專案，py 端照樣掃已登記專案的名字與路徑。
   if (scope === "global") {
     const gateCwd = project_cwd || process.cwd();
     const rg = await spawnAtomCli("realm_check", {
@@ -353,14 +353,13 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
   }
 
   // 落點／定位／路由一律問 py 一次（lib/atom_io.locate_atom 單一裁決者）：cwd-scope 防護、
-  // 範疇閘（缺 domain 拒寫並列 Lv1）、feedback-* 失敗家族、local realm 自動分類、subdir
+  // 範疇閘（缺 domain 拒寫並列 Lv1）、feedback-* 失敗家族、realm=local 拒寫（本地區已退場）、subdir
   // 沙盒、敏感 audience → _pending_review、分隔符變體撞名、既有檔定位（含子夾）。
-  // js 不自算任何路徑，只採用 target_dir / index_dir / index_root / rel_path。
+  // js 不自算任何路徑，只採用 target_dir / index_dir / index_root / rel_path；落點資料夾在 py 落檔那一刻才建。
   const lr0 = await spawnAtomCli("locate", {
     title, scope, project_cwd, role, user, audience, realm, domain, triggers,
     subdir, mode, allow_new_category: !!allow_new_category, enforce_cwd_scope: true,
     cross_project: !!cross_project, secret: !!secret,
-    ...(Array.isArray(entry) && { entry: entry.map((e) => e.trim()) }),   // 自動 realm 看 Entry（ENTRY_BOUND_STAYS_CORE）
   });
   if (!lr0.ok) {
     // 插件版才改寫（安裝版維持原錯誤）。專案層（shared／專案 personal／role）寫入，但這個 cwd 底下還沒有專案記憶層（新使用者第一張專案卡會踩到）：
@@ -386,16 +385,6 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
   const scopeLabel = loc.scope_label;
   const category = loc.category || null;
   const existingPath = lr0.path || null;
-  if (Array.isArray(loc.auto_realm) && loc.auto_realm.length) {
-    realm = "local";
-    domain = loc.domain;
-    try { process.stderr.write(
-      `[atom_write] auto-realm: ${slug} → local/${domain} (matched: ${loc.auto_realm.join(",")})\n`); } catch {}
-  }
-  if (loc.realm_hold) {
-    try { process.stderr.write(
-      t("mcp.atom_tools.realm_hold", { rule: loc.realm_hold.rule, slug, entry: loc.realm_hold.entry.join(","), would: loc.realm_hold.would }) + "\n"); } catch {}
-  }
   let pendingReviewBy = pending_review_by || null;
   if (loc.routed_to_pending && !pendingReviewBy) pendingReviewBy = "management";
 
@@ -419,7 +408,6 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
       return reply(
         `Atom already exists: ${existingPath || filePath} — use mode=append or mode=replace`, true);
     }
-    fs.mkdirSync(memDir, { recursive: true });
 
     // 原子記憶語意契約：新 atom 必須 [臨]
     if (confidence !== "[臨]") {
@@ -433,9 +421,9 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
 
     let gateWarnings = [];
     let gateInfo = "";
-    // 去重只比「寫入者能 append 到」的層：global + ~/.claude 本地 atom + 當前專案
-    // 自己的 shared／role／personal。不限層會撞到別的專案、別人 personal 的 atom。衝突偵測比同一組層。
-    const gateLayers = dedupLayersFor(isOrg ? "org" : scope, baseDir, { role, user, personalGlobal: !!loc.personal_global, localLayer: loc.dedupe_local !== false });   // dedupe_local 由 py 判；舊 py 沒這欄＝照舊比本地層
+    // 去重只比「寫入者能 append 到」的層：global + 當前專案自己的 shared／role／personal（已退場的本地層不比：
+    // py locate 回 dedupe_local=false）。不限層會撞到別的專案、別人 personal 的 atom。衝突偵測比同一組層。
+    const gateLayers = dedupLayersFor(isOrg ? "org" : scope, baseDir, { role, user, personalGlobal: !!loc.personal_global, localLayer: loc.dedupe_local !== false });   // 舊 py 沒這欄＝照舊比本地層
     {
       // 閘一律跑：skip_gate 只跳 dedup／quality（py 端 skip_gate=true），預算與分型（kind／route_to／
       // 缺段／Depends）照做；「記住」與 skip_gate 都不等於可以把個案敘事整坨塞進 atom。
@@ -546,7 +534,6 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
         if (fs.existsSync(filePath)) {   // 既有卡定位不看 _pending_review：同名草稿只能在這裡擋，否則 create 會蓋掉它
           return reply(t("mcp.atom_tools.pending_exists", { path: filePath }), true);
         }
-        fs.mkdirSync(memDir, { recursive: true });
         if (!pendingReviewBy) pendingReviewBy = "management";
         relPath = path.relative(indexRoot, filePath).replace(/\\/g, "/");
         const m0 = (cr.matches || []).find((m) => m.atom_name === cr.primary) || (cr.matches || [])[0] || {};
@@ -580,7 +567,6 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
                ...(Array.isArray(depends) && { depends }) },
       kind_hint,
       dry_run,
-      ...(loc.realm_hold && { realm_hold: loc.realm_hold }),   // py 落檔成功後寫 realm_hold 帳
     });
     if (!cr.ok) {
       return reply(`atom_create funnel failed: ${cr.error}`, true);
@@ -726,7 +712,7 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
     // 原行寫入當時已驗過，且其目標之後若被退役也不該讓這次 replace 失敗。
     if (Array.isArray(supersedes) && supersedes.length) {
       const sc = await spawnAtomCli("check_supersedes", {
-        targets: supersedes, self_slug: slug, index_dir: indexDir, index_root: indexRoot,
+        targets: supersedes, self_slug: slug, index_dir: indexDir, index_root: indexRoot, self_path: filePath,
       });
       if (!sc.ok) return reply(`supersedes rejected: ${sc.error}`, true);
     }
@@ -763,8 +749,7 @@ async function toolAtomWrite(id, args, send = sendToolResult) {
           : prevSupersedes ? `, supersedes kept=[${supersedesOut.join(", ")}]` : "") + ")");
     }
 
-    fs.mkdirSync(memDir, { recursive: true });
-    // 走 lib.atom_io.write_raw funnel
+    // 走 lib.atom_io.write_raw funnel（落檔那一刻才建資料夾）
     const wr = await funnelWriteRaw(filePath, content, "mcp", "atom_replace");
     if (!wr.ok) {
       return reply(`funnel write_raw failed: ${wr.error}`, true);
@@ -1347,7 +1332,7 @@ function formatAtomMoveReport(raw) {
  *  （locate → memory-audit.delete_atom(project_dir)）。js 只組 payload、轉述結果、
  *  附 receipt、專案層成功後刷該專案 MEMORY.md catalog。 */
 async function toolAtomRetire(id, args) {
-  let { atom_name, scope, project_cwd, role, user, reason, dry_run } = args;
+  let { atom_name, scope, project_cwd, role, user, reason, dry_run, confirm_core } = args;
   if (!atom_name || !scope) {
     return sendToolResult(id, "atom_retire: atom_name and scope are required", true);
   }
@@ -1365,8 +1350,9 @@ async function toolAtomRetire(id, args) {
   }
   dry_run = !!dry_run;
 
+  // confirm_core：退役根層核心卡要呼叫端明帶布林 true，其他值一律不轉（py 端也只認 true）
   const r = await spawnAtomCli("retire", {
-    atom_name, scope, project_cwd, role, user, reason, dry_run,
+    atom_name, scope, project_cwd, role, user, reason, dry_run, confirm_core: confirm_core === true,
   });
   // py extra 契約：{op:"retire", atom, old_path, new_path, index_ok, steps_done:[], steps_failed:[]}
   // 缺欄位以已知值補齊（op/atom 由本側、path 取 r.path）。

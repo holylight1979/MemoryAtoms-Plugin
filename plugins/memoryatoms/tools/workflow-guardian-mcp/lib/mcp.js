@@ -184,8 +184,8 @@ const TOOL_DEFINITIONS = [
           description: "Optional Merge-strategy metadata. Default ai-assist (omitted from file).",
         },
         realm: {
-          type: "string", enum: ["core", "local"],
-          description: "V5+ realm (orthogonal to scope; only effective when scope=global). 'core' (default) = cross-project knowledge in memory/, injected in every project. 'local' = ~/.claude-only knowledge routed to memory/_local/<domain>/, injected ONLY when the working dir is under ~/.claude (zero cost in external projects). Use 'local' for memory-system/tooling/brain-world knowledge that is irrelevant outside ~/.claude. The atom keeps scope=global; realm is derived from its path, not stored as a field.",
+          type: "string", enum: ["core"],
+          description: t("mcp.atom_write.param_realm"),
         },
         domain: {
           type: "string",
@@ -485,7 +485,7 @@ const TOOL_DEFINITIONS = [
               reason: { type: "string", description: t("mcp.knowledge_harvest_report.param_reason") },
               route: {
                 type: "string",
-                enum: ["part_doc", "global", "org", "local", "shared", "candidate_global", "personal"],
+                enum: ["part_doc", "global", "org", "shared", "candidate_global", "personal"],
                 description: t("mcp.knowledge_harvest_report.param_route"),
               },
               candidate_global: { type: "boolean", description: t("mcp.knowledge_harvest_report.param_candidate_global") },
@@ -516,6 +516,7 @@ const TOOL_DEFINITIONS = [
         user: { type: "string", description: t("mcp.atom_retire.param_user") },
         reason: { type: "string", description: t("mcp.atom_retire.param_reason") },
         dry_run: { type: "boolean", description: t("mcp.atom_retire.param_dry_run") },
+        confirm_core: { type: "boolean", description: t("mcp.atom_retire.param_confirm_core") },
       },
       required: ["atom_name", "scope", "reason"],
     },

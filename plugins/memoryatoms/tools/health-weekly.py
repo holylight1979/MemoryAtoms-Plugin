@@ -53,7 +53,7 @@ if str(CODE_DIR) not in sys.path:
 from lib.atom_index_json import load_personal_rows  # noqa: E402
 from lib.atom_locations import LEGACY_LOCAL_ATOMS_REL, LOCAL_ATOMS_REL  # noqa: E402
 from lib.edition import layered_config  # noqa: E402  插件版出廠設定墊底
-from lib.wg_platform import no_window_flags, no_window_kwargs, find_claude  # noqa: E402
+from lib.wg_platform import no_window_flags, no_window_kwargs, find_claude, paste_command  # noqa: E402
 from lib.sensitive_gate import is_secret_path, secret_value_found  # noqa: E402
 from lib.project_root import claude_data_dir, vector_service_port  # noqa: E402
 from lib.i18n import t  # noqa: E402
@@ -136,17 +136,18 @@ def _provenance_anti_rot(now: datetime, days: int) -> tuple[int, int, str]:
     return fixed, len(cands), ""
 
 
-def _legacy_local_cards() -> int:
-    """舊本地根（相容期）還有幾張卡：本地卡新址是 memory/_local/，舊址 _AIDocs/_atoms/ 只該在搬卡完成前還有東西。
-    _INDEX.md 等底線開頭的檔與 _distant/ 不算卡。舊夾不存在回 0。"""
-    base = CLAUDE_DIR / LEGACY_LOCAL_ATOMS_REL
-    if not base.is_dir():
-        return 0
+def _retired_local_cards() -> int:
+    """已退場的本地區（memory/_local/，更早的舊位置 _AIDocs/_atoms/）還留幾張卡：只該在搬回核心範疇完成前還有東西。
+    _INDEX.md 等底線開頭的檔與 _distant/ 不算卡。兩處都不存在回 0。"""
     n = 0
-    for p in base.rglob("*.md"):
-        if p.name.startswith("_") or "_distant" in p.relative_to(base).parts:
+    for rel in (LOCAL_ATOMS_REL, LEGACY_LOCAL_ATOMS_REL):
+        base = CLAUDE_DIR / rel
+        if not base.is_dir():
             continue
-        n += 1
+        for p in base.rglob("*.md"):
+            if p.name.startswith("_") or "_distant" in p.relative_to(base).parts:
+                continue
+            n += 1
     return n
 
 
@@ -720,9 +721,11 @@ def collect() -> dict:
         yellow.append(t("cli.health_weekly.leak_check_failed"))
     elif leaks:
         add_red("secret_leaks", t("cli.health_weekly.leaks", count=len(leaks), files="、".join(leaks[:5])), t("hook.phase_alerts.fix.secret_leaks", count=len(leaks)))
-    n_legacy = _legacy_local_cards()   # 相容期提醒：舊位置還有本地卡就黃燈（搬完才熄）
-    if n_legacy:
-        yellow.append(t("cli.health_weekly.legacy_local_cards", count=n_legacy, legacy=LEGACY_LOCAL_ATOMS_REL, new=LOCAL_ATOMS_REL))
+    n_local = _retired_local_cards()   # 本地區已退場：還留著舊本地卡就黃燈，附怎麼搬（搬完才熄）
+    if n_local:
+        yellow.append(t("cli.health_weekly.local_cards_retired", count=n_local,
+                        move=paste_command(TOOLS / "atom-set-realm.py", "set", "<name>", "--to-core", "--category", "<Lv1/Lv2>"),
+                        rebuild=paste_command(TOOLS / "sync-atom-index.py", "--rebuild")))
     none_hit, mixed = _secret_misfiled()
     if none_hit or mixed:
         yellow.append(t("cli.health_weekly.secret_misfiled", none_hit=none_hit, mixed=mixed))

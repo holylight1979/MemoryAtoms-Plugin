@@ -261,14 +261,7 @@ def core_target_gate(to_dir: Path, dst_index: Path, *, dry_run: bool,
     target, err = core_write_target("/".join(segs), allow_new=False)
     if err:
         _fail(f"target category rejected: {err}")
-    canon_dir = Path(target["dir"])
-    if dry_run:
-        # core_write_target 會 mkdir 落點：dry-run 不留副作用（空目錄鏈往上清、非空自然停）
-        prune_empty_parents(canon_dir, GLOBAL_MEMORY)
-        try:
-            canon_dir.rmdir()
-        except OSError:
-            pass
+    canon_dir = Path(target["dir"])   # core_write_target 只算路徑、不建資料夾（真搬時 move_atom_pair 才建）：dry-run 零副作用
     note = None
     if canon_dir.resolve(strict=False) != Path(to_dir).resolve(strict=False):
         note = f"target snapped to canonical category dir: {canon_dir}"

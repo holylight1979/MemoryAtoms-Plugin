@@ -72,8 +72,8 @@ SHARED_DIR_NAME = "shared"                    # 專案記憶 shared scope 子樹
 PERSONAL_DIR_NAME = "personal"                # personal scope 子樹（含 role.md 宣告檔）
 ROLES_DIR_NAME = "roles"                      # role scope 子樹
 WISDOM_DIR_NAME = "wisdom"                    # Wisdom Engine 設計文件（DESIGN.md），非 atom
-LOCAL_DIR_NAME = "_local"                     # 本地範疇（realm=local）的卡：memory/_local/<分類>/，只在資料根底下或記憶系統原始碼樹裡工作時才想起；
-                                              # 從 memory/ 往下掃一律跳過，由本地根自己掃（lib/atom_locations.atom_search_roots）
+LOCAL_DIR_NAME = "_local"                     # 已退場的本地區（realm=local）：memory/_local/<分類>/ 只剩還沒搬走的舊卡，不收新卡；
+                                              # 從 memory/ 往下掃一律跳過，有這個資料夾才由本地根自己掃（lib/atom_locations.atom_search_roots）
 
 # 衍生物：可從 atom 檔重建、不進版控（lib/vcs_ignore 自動設 ignore）
 DERIVED_FILES = (ATOM_INDEX_JSON, ATOM_INDEX, ATOM_INDEX_JSON + ".lock")   # .lock＝索引跨行程鎖旁檔（lib/atom_index_json.index_lock）
@@ -111,7 +111,7 @@ OPTIONAL_METADATA = frozenset({
     "Status",  # 選填現況一行（如「案結 2026-07-29」）；cold/skip 一行注入時附帶。
     "Quote",  # 觸發這張卡片的使用者原話引述（單行 ≤200 字）；PostToolUse 自動填、回填腳本補
                # 只寫現況，禁歷史敘事/版本脈絡（feedback-live-檔與記憶不留版本操作脈絡）
-    "Entry",  # 切入點代號標記（逗號分隔，如 E04, E08）；沒有程式依它送卡，realm 自動搬移照它擋（ENTRY_BOUND_STAYS_CORE）
+    "Entry",  # 切入點代號標記（逗號分隔，如 E04, E08）；沒有程式依它送卡或搬卡
 })
 
 # 行動 always required; 知識 or 印象（指標型 atom 變體）二選一
@@ -189,6 +189,88 @@ def slugify(title: str) -> str:
     s = _SLUG_DASH_RE.sub("-", s)
     s = s.strip("-")
     return s or "untitled"
+
+
+# ─── 程式自動寫的卡：觸發詞規則 ───────────────────────────────────────────────
+# 來源以這些前綴開頭＝程式自動寫的卡（hook 背景萃取、工具批量產卡、記憶伺服器回信照做）。
+# 手寫（mcp：對話裡的 atom_write）、使用者確認（user:）、測試（test）不算，觸發詞規則不管它們。
+AUTO_WRITE_SOURCE_PREFIXES = ("hook:", "tool:", "server:")
+
+# 日常字與種類單字：一句平常話就會出現，當觸發詞會讓卡每場都被送。整個觸發詞（不分大小寫、去頭尾空白標點）等於其中一個才算；
+# 「名稱＋種類」片語（例：memory-search 工具）與專名（git、ollama）不在這裡。
+AUTO_TRIGGER_COMMON_WORDS = frozenset({
+    # 英文常用字
+    "about", "access", "action", "actions", "add", "after", "again", "all", "also", "and", "any", "app", "apply",
+    "auto", "back", "bad", "base", "before", "best", "better", "block", "both", "build", "but", "call", "can",
+    "case", "change", "changes", "check", "clean", "clear", "close", "code", "copy", "create", "current", "data",
+    "default", "delete", "detail", "details", "do", "done", "edit", "else", "end", "error", "errors", "event",
+    "example", "fail", "failed", "file", "files", "find", "first", "fix", "for", "from", "get", "good", "help",
+    "here", "how", "idea", "info", "input", "issue", "item", "items", "just", "keep", "key", "last", "line",
+    "lines", "list", "load", "log", "look", "main", "make", "more", "move", "must", "name", "need", "new", "next",
+    "not", "note", "now", "old", "one", "only", "open", "option", "options", "other", "out", "output", "page",
+    "part", "path", "plan", "please", "problem", "read", "real", "reason", "remove", "report", "result", "review",
+    "rule", "rules", "run", "same", "save", "see", "set", "should", "show", "some", "start", "state", "status",
+    "step", "still", "stop", "sure", "take", "task", "test", "text", "that", "the", "then", "there", "thing",
+    "this", "time", "todo", "try", "two", "type", "update", "use", "used", "user", "using", "value", "version",
+    "view", "want", "way", "what", "when", "where", "which", "why", "will", "with", "work", "write", "yes", "you",
+    # 這套系統的種類單字
+    "agent", "agents", "atom", "atoms", "auto-capture", "card", "cards", "claude", "command", "commands", "config",
+    "doc", "docs", "guardian", "hook", "hooks", "index", "mcp", "memory", "model", "plugin", "plugins", "project",
+    "projects", "prompt", "prompts", "readme", "script", "scripts", "server", "session", "sessions", "setting",
+    "settings", "skill", "skills", "tool", "tools", "trigger", "triggers", "workflow",
+    # 中文常用字
+    "資料", "程式", "程式碼", "懷疑", "問題", "檔案", "設定", "修改", "測試", "錯誤", "使用者", "專案", "工具",
+    "文件", "功能", "方法", "結果", "東西", "處理", "執行", "檢查", "確認", "需要", "這個", "那個", "現在", "今天",
+    "一下", "卡片", "記憶", "規則", "系統", "指令", "技能", "對話", "回覆", "說明", "內容", "時間", "版本", "更新",
+    "新增", "刪除", "注意", "重要", "原因", "做法", "步驟", "目標", "計畫",
+})
+
+AUTO_TRIGGER_COMMON = "common_word"   # screen_auto_triggers 擋下的原因：日常字、種類單字、太短、沒有字
+AUTO_TRIGGER_CARD_NAME = "card_name"  # 擋下的原因：等於別張卡的卡名
+
+_TRIGGER_EDGE_PUNCT = " \t\"'`.,;:!?()[]{}<>「」『』（）【】，。；：！？、"
+_HAS_WORD_CHAR_RE = re.compile(r"[^\W_]")   # 任一語言的字母或數字
+
+
+def is_auto_write_source(source: Optional[str]) -> bool:
+    """這筆寫入是不是程式自動寫的（來源前綴見 AUTO_WRITE_SOURCE_PREFIXES）。"""
+    return str(source or "").startswith(AUTO_WRITE_SOURCE_PREFIXES)
+
+
+def _is_common_trigger(term: str) -> bool:
+    """整個觸發詞是日常字或種類單字、ASCII 兩字以下、單一非 ASCII 字，或沒有任何字母數字中文。"""
+    if not _HAS_WORD_CHAR_RE.search(term):
+        return True
+    if term.isascii() and len(term) <= 2:
+        return True
+    if not term.isascii() and len(term) == 1:
+        return True
+    return term.casefold() in AUTO_TRIGGER_COMMON_WORDS
+
+
+def screen_auto_triggers(triggers: Iterable[Any], *, title: str = "",
+                         card_names: Iterable[str] = ()) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """程式自動寫的卡的觸發詞篩選（規則：批量產生的觸發詞只放專名與「名稱＋種類」片語）。
+    回 (留下的, 擋下的 [(觸發詞, 原因)])，原因是 AUTO_TRIGGER_COMMON 或 AUTO_TRIGGER_CARD_NAME。
+    card_names：同層看得到的卡名；觸發詞 slugify 後等於其中一張（這張自己的 title 不算）就擋。空字串與重複的直接略過。"""
+    own = slugify(title) if title else ""
+    names = {slugify(n) for n in card_names if n} - {own}
+    kept: List[str] = []
+    dropped: List[Tuple[str, str]] = []
+    seen: set = set()
+    for raw in triggers or []:
+        term = str(raw or "").strip()
+        if not term or term.casefold() in seen:
+            continue
+        seen.add(term.casefold())
+        core = term.strip(_TRIGGER_EDGE_PUNCT)
+        if _is_common_trigger(core):
+            dropped.append((term, AUTO_TRIGGER_COMMON))
+        elif slugify(core) in names:
+            dropped.append((term, AUTO_TRIGGER_CARD_NAME))
+        else:
+            kept.append(term)
+    return kept, dropped
 
 
 def is_atom_file(path: Path, memory_root: Path) -> bool:

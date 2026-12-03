@@ -69,10 +69,11 @@ LEGACY_FAILURES_REL = "_AIDocs/Failures"
 FAILURES_RELS = (FAILURES_REL, LEGACY_FAILURES_REL)
 FEEDBACK_TITLE_PREFIX = "feedback-"
 
-# 本地範疇（realm=local）：只在開發記憶系統的地方（資料根底下、記憶系統原始碼樹裡）工作時才想起的卡，物理落 memory/_local/<domain>/，
-# 索引仍在 memory/_atom_index.json。realm **不存欄位**——由 index path 前綴推導（is_local_realm_path）。
-# 舊址 _AIDocs/_atoms/ 僅供讀端相容（搬家期間兩處都認），寫端一律落新址；同失敗家族 FAILURES_RELS 的做法。
-# 注入閘門只在 cwd 在資料根底下或記憶系統原始碼樹裡時才納入 local（hooks/wg_core.local_cards_recalled_at）。JS 端不算路徑，落點一律問 py（atom_io_cli locate）。
+# 本地範疇（realm=local，memory/_local/<domain>/；更早的舊址 _AIDocs/_atoms/）已退場：根層的卡只有兩個家——跨專案知識住
+# memory/<範疇>/、本人的住 personal。任何寫入路徑都不再落這兩處（atom_io._resolve_target_impl 拒 realm=local、
+# atom_io_cli._core_layout_gate_error 拒落點、lib/memory_layout 允許清單不收 _local）。下面的常數與判式只留給讀端：
+# 還沒搬走的舊卡照樣認得、照樣只在 cwd 在資料根底下或記憶系統原始碼樹裡時注入（hooks/wg_core.local_cards_recalled_at），
+# 開場一行提示怎麼搬（tools/atom-set-realm.py set <卡名> --to-core --category <Lv1/Lv2>）。realm 不存欄位，由 index path 前綴推導。
 LOCAL_ATOMS_DIR = GLOBAL_MEMORY_DIR / LOCAL_DIR_NAME
 LOCAL_ATOMS_REL = f"{CORE_ATOMS_REL}/{LOCAL_DIR_NAME}"
 LEGACY_LOCAL_ATOMS_DIR = CLAUDE_DIR / "_AIDocs" / "_atoms"
@@ -258,23 +259,31 @@ def is_core_protected_name(name: str) -> bool:
     return nm in LOCAL_REALM_CORE_PROTECTED_EXACT or nm.startswith(LOCAL_REALM_CORE_PROTECTED_PREFIXES)
 
 
+def _relative_to(path, root) -> Optional[Path]:
+    try:
+        return Path(path).resolve().relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return None
+
+
+def is_core_protected_location(path, *, memory_dir: Optional[Path] = None) -> bool:
+    """卡（或將寫成的卡）住在根層全域層、不在個人層 ⇒ True：memory/<範疇>/、memory/Failures/、本地卡 memory/_local/，
+    以及舊址 _AIDocs/_atoms/、_AIDocs/Failures/。個人層 personal/<user>/、專案層、公司層 ⇒ False。
+    memory_dir＝根層記憶根，預設 GLOBAL_MEMORY_DIR（呼叫端把根指到別處時傳入）。"""
+    if any(_relative_to(path, r) is not None for r in (LOCAL_ATOMS_DIR, LEGACY_LOCAL_ATOMS_DIR, LEGACY_FAILURES_DIR)):
+        return True
+    rel = _relative_to(path, memory_dir or GLOBAL_MEMORY_DIR)
+    return rel is not None and not is_personal_path(rel.as_posix())
+
+
 def is_core_protected_atom(name: str, path=None, *, memory_dir: Optional[Path] = None) -> bool:
-    """退役／取代閘用：名字命中保護清單即受保護，只有住在個人層 personal/<user>/ 的卡例外（全域或專案層都算）。
-    path 相對 memory_dir、算不出再相對 GLOBAL_MEMORY_DIR 判；沒給 path 或兩個根都算不出 → 照名字判（保守）。
-    分類器、活化懲罰、遺忘篩選仍只看名字，不走這裡。"""
+    """退役／取代閘用的「根層核心卡」：名字命中保護清單，且卡住在根層全域層、不在個人層（is_core_protected_location）。
+    個人層、專案層、公司層的同前綴卡歸該層自己決定去留。沒給 path → 照名字判（保守）。
+    根層核心卡怎麼放行由閘決定：取代要新卡也在根層全域層（atom_io.check_supersedes），退役要呼叫端明帶
+    confirm_core（memory-audit.delete_atom）。分類器、活化懲罰、遺忘篩選仍只看名字，不走這裡。"""
     if not is_core_protected_name(name):
         return False
-    if path is None:
-        return True
-    for root in (memory_dir, GLOBAL_MEMORY_DIR):
-        if root is None:
-            continue
-        try:
-            rel = Path(path).resolve().relative_to(Path(root).resolve())
-        except (OSError, ValueError):
-            continue
-        return not is_personal_path(rel.as_posix())
-    return True
+    return path is None or is_core_protected_location(path, memory_dir=memory_dir)
 
 
 def classify_realm(name: str, triggers: Optional[Iterable[str]] = None,
@@ -320,9 +329,8 @@ def classify_realm(name: str, triggers: Optional[Iterable[str]] = None,
     }
 
 
-# 有名規則：綁了 Entry 的卡（切入點判準卡）不自動搬 realm。Entry 卡要在切入點那一刻送到眼前，
-# local 只在 ~/.claude 注入、受測資料根也只帶 memory/，自動搬過去那個切入點就只剩退路雜訊。
-# 詞庫照樣會命中這種卡（例：卡名含 codex → Tools），所以擋在搬移候選、不改詞庫判法。
+# 有名規則：綁了 Entry 的卡（切入點判準卡）留在核心範疇。本地區（realm=local）已退場、沒有任何自動搬移，
+# 這條規則現在沒有程式要擋；名字與 entry_bound_ids 留給讀 Entry 綁定的呼叫端與既有帳（op=realm_hold）對得上。
 ENTRY_BOUND_STAYS_CORE = "ENTRY_BOUND_STAYS_CORE"
 
 
@@ -330,8 +338,7 @@ def entry_bound_ids(index_entry: Optional[Dict[str, Any]], md_path: Optional[Pat
     """這張卡綁的 Entry 代號：讀得到檔就照檔頭 metadata 區的 `- Entry:` 行（真相；索引由它同步），
     沒給檔或讀不到才退用索引 `entry` 欄；都沒有回 []。
 
-    ENTRY_BOUND_STAYS_CORE 的判定只住這裡：realm 自動搬移（wg_atoms._sweep_realm_auto_migrate）靠它擋，
-    手動搬（tools/atom-set-realm.py）靠它印警告。
+    Entry 綁定的判定只住這裡（本地區退場後沒有自動搬移要擋，目前沒有程式呼叫端）。
     """
     try:
         text = Path(md_path).read_text(encoding="utf-8-sig") if md_path is not None else None
@@ -351,9 +358,9 @@ def entry_bound_ids(index_entry: Optional[Dict[str, Any]], md_path: Optional[Pat
 
 
 def atom_search_roots(include_failures: bool = True, include_local: bool = True) -> List[Path]:
-    """全域 atom 搜尋根目錄：memory/、舊址 _AIDocs/Failures/、本地根 memory/_local/，相容期再加舊本地根 _AIDocs/_atoms/（存在才列）。
+    """全域 atom 搜尋根目錄：memory/、舊址 _AIDocs/Failures/、已退場的本地根 memory/_local/，再加更早的舊本地根 _AIDocs/_atoms/（存在才列）。
 
-    include_local 預設 True：local atom 必須被 self-iterate / audit / index-rebuild 掃到，
+    include_local 預設 True：還沒搬走的舊本地卡必須被 self-iterate / audit / index-rebuild 掃到（不收新卡，但舊卡不能從索引掉出去），
     否則無 decay/promote/usefulness 歸屬而凍結。本地根在 memory/ 裡面，但從 memory/ 往下掃會跳過它
     （atom_spec.SKIP_DIRS 含 _local），所以要列成自己的根。dir 不存在時由 caller（iter_atom_files_multi）
     的 `is_dir()` 守門略過，故空目錄無副作用。
@@ -453,36 +460,12 @@ def failures_write_target(topic: Optional[str] = None) -> Dict[str, Any]:
     `topic`＝主題範疇（與核心 Lv1 同名，如「驗證與實證」）；經 validate_category_path 沙盒化，
     非法/空 → 落 Failures 根（寫入閘啟用後由 caller 要求必填）。
     回 {dir, base, index_dir, index_root} — caller 自行疊加 scope_label / error / routed_* 旗標。
-    MIRROR: realm.js applyFeedbackRouting — keep in sync。
+    只算路徑、不建資料夾（落檔那一刻才建：atom_io.write_text_lf）。MIRROR: realm.js applyFeedbackRouting — keep in sync。
     """
     target = FAILURES_DIR
     segs, _err = validate_category_path(topic or "")
     if segs:
         target = FAILURES_DIR.joinpath(*segs)
-    target.mkdir(parents=True, exist_ok=True)
-    return {
-        "dir": target,
-        "base": target,
-        "index_dir": GLOBAL_MEMORY_DIR,
-        "index_root": CLAUDE_DIR,
-    }
-
-
-def local_write_target(domain: Optional[str] = None) -> Dict[str, Any]:
-    """local-realm 路由：本地範疇 atom 物理落 memory/_local/<domain_path>/（只寫新址，舊址 _AIDocs/_atoms/ 只讀），
-    索引仍在 memory/_atom_index.json（index_root=CLAUDE_DIR → rel_path 以 memory/_local/ 開頭）。
-
-    domain 支援**多段階層路徑**（如 "OS/Windows/WSL"，mkdir-p 全鏈）；空/全非法 →
-    LOCAL_REALM_DEFAULT_DOMAIN。每段過 `_clean_segment`（拒 `..`/分隔符/`_`前綴等），
-    防寫到樹外（path traversal）。回 {dir, base, index_dir, index_root}。
-    """
-    dom = (domain or "").strip() or LOCAL_REALM_DEFAULT_DOMAIN
-    safe = [_clean_segment(s) for s in dom.split("/") if s.strip()]
-    safe = [s for s in safe if s][:LOCAL_REALM_MAX_DEPTH]
-    if not safe:  # 全非法/空 → fail-safe 落 catch-all，永不寫到樹外
-        safe = [LOCAL_REALM_DEFAULT_DOMAIN]
-    target = LOCAL_ATOMS_DIR.joinpath(*safe)
-    target.mkdir(parents=True, exist_ok=True)
     return {
         "dir": target,
         "base": target,
@@ -497,7 +480,7 @@ def project_subdir_target(base: Path, subdir: str) -> tuple:
     支援「一 repo 多專案分區」佈局（memory/projects/<專案名>/）一次寫到位。
     逐段 _clean_segment 沙盒化（拒 `..`/分隔符/`_`前綴/非法字元），再拒
     _LOCATE_SKIP_DIRS 保護段（personal/roles/episodic…）——subdir 不得寫進
-    受保護子樹。回 (target_dir|None, error|None)；合法時 mkdir-p。
+    受保護子樹。回 (target_dir|None, error|None)；只算路徑、不建資料夾（落檔那一刻才建）。
     MIRROR: atom-tools.js resolveSubdirTarget — keep in sync。
     """
     raw_segs = [s for s in (subdir or "").replace("\\", "/").split("/") if s.strip()]
@@ -511,9 +494,7 @@ def project_subdir_target(base: Path, subdir: str) -> tuple:
         if seg in _LOCATE_SKIP_DIRS:
             return (None, f"subdir segment protected: {seg!r}")
         segs.append(seg)
-    target = Path(base).joinpath(*segs)
-    target.mkdir(parents=True, exist_ok=True)
-    return (target, None)
+    return (Path(base).joinpath(*segs), None)
 
 
 # ─── Locate existing atom（append/replace 的實體檔定位） ─────────────────────
@@ -1000,7 +981,7 @@ def core_write_target(domain: Optional[str], allow_new: bool = False,
     Lv1 必須在 taxonomy 閉合清單（正名／slug／別名皆可，snap 回正名）；未知 Lv1 → 拒，
     除非 allow_new=True（仍須通過保留名／字元集）。Lv2 自由，對既有同深度兄弟 snap
     （normalize_domain_path）。`Failures` 走 failures_write_target，不由此函式處理。
-    不做 mkdir 以外的副作用；不猜、不落 Else。
+    只算路徑、零副作用（不建資料夾：落檔那一刻才建）；不猜、不落 Else。
     """
     try:
         from .atom_taxonomy import core_categories, match_lv1, TaxonomyUnavailable
@@ -1030,7 +1011,6 @@ def core_write_target(domain: Optional[str], allow_new: bool = False,
     if err or not segs or segs[0] != lv1:
         return (None, err or f"category path invalid: {canon!r}")
     target = GLOBAL_MEMORY_DIR.joinpath(*segs)
-    target.mkdir(parents=True, exist_ok=True)
     return ({
         "dir": target, "base": target,
         "index_dir": GLOBAL_MEMORY_DIR, "index_root": CLAUDE_DIR,
@@ -1098,6 +1078,7 @@ def project_category_target(base: Path, domain: Optional[str], allow_new: bool =
     Lv1 閉合清單＝核心 taxonomy Lv1（正名／slug／別名 snap）∪ 專案 `shared/_taxonomy.json`
     domains 鍵（專案自訂 Lv1，casefold 比對）。未知 → 拒，除非 allow_new。Lv2 自由，對
     root_dir 下既有兄弟資料夾 snap。`root_dir` 給了（subdir 分區）→ 範疇落在該分區之下。
+    只算路徑、不建資料夾（落檔那一刻才建）。
     """
     try:
         from .atom_taxonomy import core_categories, match_lv1, TaxonomyUnavailable
@@ -1146,7 +1127,6 @@ def project_category_target(base: Path, domain: Optional[str], allow_new: bool =
         return (None, err or f"category path invalid: {canon!r}")
     segs[0] = lv1
     target = root.joinpath(*segs)
-    target.mkdir(parents=True, exist_ok=True)
     return ({
         "dir": target, "base": base,
         "index_dir": base, "index_root": base.parent,
@@ -1174,7 +1154,7 @@ def _clean_segment(seg: str) -> str:
 
     拒：空、含路徑分隔（/ \\）、`_`/`.` 前綴（避免 _INDEX/_meta 衝突、隱藏檔、`..` 上跳）、
     檔名不安全字元、非 CJK/ASCII 字元（_SEG_ALLOWED_RE，防跨文字系統亂碼 domain）。
-    **path traversal 的最後防線**（local_write_target / set_realm 共用）。
+    **path traversal 的最後防線**（project_subdir_target / normalize_domain_path 共用）。
     """
     s = " ".join((seg or "").split()).strip()
     if not s or "/" in s or "\\" in s:

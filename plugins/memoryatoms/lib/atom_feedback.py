@@ -44,7 +44,8 @@ def _user() -> str:
 
 def _memory_root_of(atom_path: Path) -> Path:
     """票據檔跟著卡住的那棵樹走，三種樹 vcs-sync 都會同步：
-    專案層（路徑含 /.claude/memory/）→ 該專案 memory；local realm（memory/_local；相容期含舊址 _AIDocs/_atoms）→ 該目錄；其餘 → 全域 memory。"""
+    專案層（路徑含 /.claude/memory/）→ 該專案 memory；還沒搬走的舊本地卡（已退場的 memory/_local、更早的 _AIDocs/_atoms）→ 該目錄
+    （卡在那裡才會走到這條）；其餘 → 全域 memory。"""
     resolved = atom_path.resolve()
     posix = resolved.as_posix()
     idx = posix.find(_PROJECT_MARK)
@@ -178,13 +179,13 @@ def _fold_root(root: Path, out: Dict[str, Any]) -> None:
 
 def fold_votes(memory_roots: Optional[List[Path]] = None, cwd: Optional[Path] = None) -> Dict[str, Any]:
     """把本機還沒套過的票套進 sidecar；冪等。
-    不給 memory_roots 時掃全域 memory、local realm、以及 cwd（預設目前目錄）往上的專案 memory。"""
+    不給 memory_roots 時掃全域 memory、還在的舊本地樹（有才掃）、以及 cwd（預設目前目錄）往上的專案 memory。"""
     if memory_roots:
         roots = [Path(r) for r in memory_roots]
     else:
-        roots = [GLOBAL_MEMORY_DIR, LOCAL_ATOMS_DIR, *_project_roots_from(Path(cwd or Path.cwd()).resolve())]
-        if LEGACY_LOCAL_ATOMS_DIR.is_dir():   # 相容期：還沒搬的舊址本地卡，票跟卡走
-            roots.insert(2, LEGACY_LOCAL_ATOMS_DIR)
+        # 本地區已退場：舊本地樹（memory/_local、_AIDocs/_atoms）還在才掃，票跟還沒搬走的卡走；沒有的機器不多出根
+        local_roots = [d for d in (LOCAL_ATOMS_DIR, LEGACY_LOCAL_ATOMS_DIR) if d.is_dir()]
+        roots = [GLOBAL_MEMORY_DIR, *local_roots, *_project_roots_from(Path(cwd or Path.cwd()).resolve())]
     out: Dict[str, Any] = {
         "applied": 0, "skipped": 0, "missing": 0, "bad_lines": 0,
         "roots": [str(r) for r in roots],

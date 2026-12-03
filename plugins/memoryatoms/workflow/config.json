@@ -295,14 +295,7 @@
     "_comment": "Memory self-healing: backend=ollama runs locally, free, one at a time; cloud + max_concurrent>1 allows parallel runs in the cloud (needs an adapter)."
   },
   "realm": {
-    "_doc": "auto_migrate: put cards into the local realm automatically (a global card written without realm, a user decision extracted while working in the data folder, and the SessionEnd sweep, all judged by memory/_meta/realm-lexicon.json). Local cards are recalled only when the working folder is inside the data folder, so for most users an automatic move hides the card. false = only an explicit realm=local, tools/atom-set-realm.py or refile puts a card there, and the write gate's duplicate check skips the local layer unless the new card itself goes there. Only an explicit true turns it on; a missing key counts as false.",
-    "auto_migrate": false,
-    "llm_fallback": {
-      "enabled": false,
-      "max_per_session": 5,
-      "min_confidence": 0.7,
-      "_comment": "For unknown-core atoms the lexicon misses, the SessionEnd sweep asks a local LLM to decide the realm and the hierarchical domain. Infrastructure failure -> defer and leave the atom in place (no wrongful demotion); unsure / low confidence -> Else; local at or above min_confidence -> move it and learn the words. Protected atoms never go to the LLM. enabled=false runs only the deterministic lexicon (including learned words)."
-    }
+    "_doc": "Retired: the local realm (memory/_local/) takes no cards. Root-layer cards have two homes: cross-project knowledge in memory/<category>/ (knowledge about the memory system itself: domain=cc-memory/<subtopic>), your own notes in personal; development history goes to _AIDocs/DevHistory/ instead of a card. Nothing reads this section any more; old keys (auto_migrate, llm_fallback) left in a machine's config are ignored without error. Move leftover local cards with tools/atom-set-realm.py set <name> --to-core --category <Lv1/Lv2>."
   },
   "deep_postmortem": {
     "_doc": "Deep post-mortem: on a high-effort failure (wisdom_retry_count>=2 / fix_escalation_triggered, AND a real failure signal: failing_tests / evasion / no completion claim), the Stop gate injects an instruction for Claude to write a full post-mortem with atom_write (what happened / root cause / design rationale / how it works / how to prevent it). Effort only counts retry / fix_esc (both error-gated at the track_retry layer, counted only while a test or lint failure is unresolved), not the number of edits to the same file. deep_postmortem_done is one-shot with its own budget of 1 and does not share stop_gate_max_blocks (sharing would let the other wrap-up gates use up the budget). Turn off with enabled:false.",

@@ -84,7 +84,7 @@ from handlers.session_start_index import (   # noqa: F401
     _split_personal_if_pending, _rebuild_index_if_missing, _regenerate_role_filtered_memory_index,
 )
 from handlers.session_start_project import (   # noqa: F401
-    _scope_layout_advisory, _aidocs_opening_lines, _local_catalog_lines, _org_advisory,
+    _scope_layout_advisory, _aidocs_opening_lines, _local_retired_lines, _org_advisory,
     _project_memory_nudge, _project_root_notice, _first_session_hint_lines, _project_rules_advisory, memory_scope_lines,
 )
 from handlers.session_start_state import (   # noqa: F401
@@ -822,10 +822,10 @@ def _reinject_compact_cards(lines: List[str], state: Dict[str, Any], config: Dic
 
 
 def _marker_file_notices(lines: List[str], cwd: str, state: Optional[Dict[str, Any]] = None) -> None:
-    """標記檔提示（標記檔讀後清）：本地範疇指標、上個 session 自動歸類搬移的卡、SessionEnd 沒跑完的殘留、效用歸因 unknown 偏高。"""
-    # V5+ realm：本地範疇 catalog 一行指標（只在資料根底下或記憶系統原始碼樹裡）
-    lines.extend(_local_catalog_lines(cwd))
-    _realm_automove_notice(lines, state)
+    """標記檔提示（標記檔讀後清）：還有舊本地卡時的搬移提示、升級前留下的自動歸類搬移標記、SessionEnd 沒跑完的殘留、效用歸因 unknown 偏高。"""
+    # 本地區已退場：索引還有舊本地卡 → 一行正向提示怎麼搬（沒有就不印）
+    lines.extend(_local_retired_lines())
+    _realm_automove_notice(lines, state)   # 自動歸本地已拆；升級前那一場留下的標記照讀一次、讀後清
 
     # SessionEnd 哨兵殘留檢查：殘留＝上個 session 的收尾流程未跑完即中斷
     # （harness timeout / 例外）→ 浮一行告警後清（收尾擁擠不得靜默失敗）。

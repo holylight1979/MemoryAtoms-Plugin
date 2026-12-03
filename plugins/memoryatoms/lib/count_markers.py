@@ -6,7 +6,7 @@ by tools/skill-index.py. The numbers are generated output, not hand-written cont
 Used by:
   - tools/sync_doc_counts.py: which docs to write (COUNT_MARKER_DOCS)
   - hooks/wg_vcs_sync.py: the background auto-commit only carries changes to these docs that differ in markers alone (EXTRA_DOC_MARKER_ONLY)
-  - tools/install.py: when the --upgrade rebase stops on one of these docs and the local side only changed markers, take the upstream side and continue
+  - tools/install.py: when the --upgrade rebase stops on one of these docs it takes the upstream side; this tells whether the local side only changed markers (for the line it prints)
 """
 from __future__ import annotations
 

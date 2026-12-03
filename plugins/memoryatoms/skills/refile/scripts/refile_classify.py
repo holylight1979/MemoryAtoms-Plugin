@@ -2,12 +2,13 @@
 """refile_classify.py — /refile 的 deterministic 引擎：輸入護欄 + 核心檔辨識 + 分類提議 + doc-ref 掃描。
 
 設計：把「能用邏輯判定」的三段護欄全收進本檔（skill-creator「邏輯優先於語意」），
-SKILL.md 只負責互動編排（取使用者確認、挑工具搬檔）。復用 realm 分類引擎：
-  classify_realm（詞庫 + py-only learned）→ miss → llm_classify_realm（Ollama，Fail-safe 四態）。
+SKILL.md 只負責互動編排（取使用者確認、挑工具搬檔）。只提議核心範疇（本地區 memory/_local/ 已退場）：
+  lib.atom_locations.classify_category（taxonomy 詞庫 → 本地 LLM 閉合清單，四態 lex|llm|unsure|error）。
+  還沒搬走的舊本地卡也走同一條，提議 `atom-set-realm.py set <卡名> --to-core --category <範疇>`。
 
 子命令:
   classify <path>      分析單一 .md：回 verdict ∈
-                         already_archived | not_found | core_file | classify
+                         not_found | core_file | classify
   docrefs  <old_rel>   搬移後掃人面向說明文件是否仍含舊 path/檔名引用（advisory）。
 
 輸出 JSON 到 stdout (UTF-8)，錯誤到 stderr。exit 0 = 成功，1 = 業務失敗，2 = 內部錯誤。
@@ -37,9 +38,9 @@ from lib.i18n import t  # noqa: E402
 CLAUDE_DIR = claude_data_dir()   # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude）：要歸檔的文件、索引、config 都在這裡
 
 from lib.atom_locations import (  # noqa: E402
-    GLOBAL_MEMORY_DIR, LEGACY_LOCAL_ATOMS_REL, LOCAL_ATOMS_REL,
-    classify_realm, enumerate_local_paths, load_learned_lexicon,
-    is_in_failures_path, is_legacy_local_realm_path, is_local_realm_path,
+    FAILURES_ROOT_NAME, GLOBAL_MEMORY_DIR,
+    classify_category, core_protected_source, is_core_protected_name,
+    is_in_failures_path, is_local_realm_path,
 )
 from lib.atom_index_json import load_atom_index_json  # noqa: E402
 
@@ -97,7 +98,7 @@ def _core_file_signals(rel: str, basename: str, stem: str) -> list[str]:
     if "_meta" in parts and basename.endswith(".json"):
         sig.append("_meta/*.json（系統設定）")
     # protected slug（核心保護清單硬擋；先於 LLM）
-    if classify_realm(stem, []).get("protected"):
+    if is_core_protected_name(stem):
         sig.append(t("cli.refile_classify.protected_slug", stem=stem))
     # memory/ 內被 bootstrap 鏈引用
     if rel.startswith("memory/"):
@@ -149,19 +150,13 @@ def classify(path_arg: str) -> dict:
     basename = p.name
     stem = p.stem
 
-    # 護欄 1：已在 atom 物理區 → 拒（已歸檔）；本地樹新位置與相容期舊位置都算
-    if is_local_realm_path(rel):
-        here = LEGACY_LOCAL_ATOMS_REL if is_legacy_local_realm_path(rel) else LOCAL_ATOMS_REL   # 訊息講它實際所在的那一處
-        return {"status": "ok", "verdict": "already_archived", "rel": rel,
-                "msg": t("cli.refile_classify.already_archived", dir=here)}
-
     if not p.exists() or not p.is_file():
         return {"status": "ok", "verdict": "not_found", "rel": rel,
                 "msg": t("cli.refile_classify.not_found", path=path_arg)}
 
     text = _read(p)
 
-    # 護欄 2：核心/設定檔辨識（關鍵；命中即不搬）
+    # 護欄 1：核心/設定檔辨識（關鍵；命中即不搬）
     sigs = _core_file_signals(rel, basename, stem)
     if sigs:
         return {"status": "ok", "verdict": "core_file", "rel": rel, "basename": basename,
@@ -169,61 +164,44 @@ def classify(path_arg: str) -> dict:
                 "is_indexed_atom": _index_entry_by_stem(stem) is not None,
                 "msg": "偵測為記憶系統核心/設定檔，不搬"}
 
-    # 護欄 3：分類提議（詞庫 → miss → LLM；Fail-safe 四態）
+    # 護欄 2：核心範疇提議（詞庫 → 本地 LLM 閉合清單；本地區已退場，不提議 local）
     entry = _index_entry_by_stem(stem)
     triggers = entry.get("triggers", []) if entry else _extract_triggers(text)
-    learned = load_learned_lexicon()
-    lex = classify_realm(stem, triggers, extra_lexicon=learned or None)
-
+    indexed_local = bool(entry and is_local_realm_path(entry.get("path", "")))
     result = {
         "status": "ok", "verdict": "classify", "rel": rel, "basename": basename, "stem": stem,
         "is_indexed_atom": entry is not None,
-        "indexed_realm": ("local" if is_local_realm_path(entry.get("path", "")) else "core") if entry else None,
+        "indexed_realm": ("local" if indexed_local else "core") if entry else None,
         "looks_like_atom": _looks_like_atom(text),
         "triggers": triggers,
     }
 
-    if lex.get("realm") == "disabled":  # 詞表沒載入：判不出核心保護名，不提議搬移（開場紅字已講怎麼補）
+    if core_protected_source() != "json":  # 詞表沒載入：判不出核心保護名，不提議搬移（開場紅字已講怎麼補）
         result.update({"classify_source": "lexicon_off", "proposed_realm": "defer",
                        "reason": t("cli.refile_classify.lexicon_off")})
         return result
 
-    if lex.get("realm") == "local":  # 詞庫命中（deterministic，免 LLM）
-        result.update({"classify_source": "lexicon", "proposed_realm": "local",
-                       "proposed_domain": lex.get("domain"), "matched": lex.get("matched", []),
-                       "confidence": 1.0, "reason": t("cli.refile_classify.lexicon_hit")})
-        return result
-
-    # 詞庫 miss（unknown core）→ 喚 LLM
-    try:
-        from realm_llm_classify import llm_classify_realm
-        llm = llm_classify_realm(stem, triggers, text, enumerate_local_paths(), _load_config())
-    except Exception as e:  # import/執行例外 → 視同基礎設施失敗（defer）
-        result.update({"classify_source": "llm_error", "proposed_realm": "defer",
-                       "reason": t("cli.refile_classify.llm_unavailable", error=str(e)[:120])})
-        return result
-
-    realm = llm.get("realm")
-    cfg = _load_config().get("realm", {}).get("llm_fallback", {})
-    min_conf = cfg.get("min_confidence", 0.7)
-    if realm == "error":
-        proposed = "defer"  # 基礎設施失敗 → 留原地，下次再試（不誤降級）
-    elif realm == "core":
-        proposed = "core"
-    elif realm == "local" and llm.get("confidence", 0.0) >= min_conf:
-        proposed = "local"
-    else:  # unsure / 低信心
-        proposed = "else"
+    failures = stem.startswith("feedback-")
+    cls = classify_category(stem, triggers, layer="failures" if failures else "core",
+                            excerpt=text, config=_load_config())
+    status = cls.get("status")
+    category = cls.get("category")
+    if status in ("lex", "llm") and category:
+        proposed, prop_cat = "core", (f"{FAILURES_ROOT_NAME}/{category}" if failures else category)
+    elif status == "error":
+        proposed, prop_cat = "defer", None   # 基礎設施失敗 → 留原地，下次再試
+    else:
+        proposed, prop_cat = "unsure", None  # 清單內選不出 → 請使用者挑範疇；都不合就不寫卡
     result.update({
-        "classify_source": "llm", "proposed_realm": proposed,
-        "proposed_domain": llm.get("domain_path") if proposed in ("local", "else") else None,
-        "confidence": llm.get("confidence", 0.0), "terms": llm.get("terms", []),
-        "reason": llm.get("reason", ""), "llm_realm": realm, "min_confidence": min_conf,
+        "classify_source": {"lex": "lexicon", "llm": "llm"}.get(status, status or "unsure"),
+        "proposed_realm": proposed, "proposed_category": prop_cat,
+        "matched": cls.get("matched", []), "confidence": cls.get("confidence", 0.0),
+        "reason": cls.get("reason", ""),
     })
     return result
 
 
-# ─── 移檔後 doc-ref 掃描（鏡像 wg_atoms._scan_doc_refs；單檔版）──────────────────
+# ─── 移檔後 doc-ref 掃描（單檔版）──────────────────
 
 
 def _doc_scan_targets() -> list[Path]:

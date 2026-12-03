@@ -12,8 +12,8 @@ sync-memory-index.py — 從 _atom_index.json 自動生成 memory/MEMORY.md
   （精準度：描述性 H1 > 現有人工描述 > 裸名）。僅作用於一般 atom 列。
 - 保留現有「知識庫查閱」段落（自動偵測 `> **知識庫查閱**：` 標記後內容）
 - **realm 雙輸出**：core atom → `MEMORY.md`（@import，全專案）；
-  本地範疇 atom（path 落 `memory/_local/`，相容期也認舊址 `_AIDocs/_atoms/`）→ 側檔 `_local_catalog.md`，僅核心環境由
-  SessionStart hook 注入。MEMORY.md 主表末尾僅留一行指標，外部專案零本地負擔。
+  還沒搬走的舊本地卡（本地區已退場；path 落 `memory/_local/`，更早的舊址 `_AIDocs/_atoms/`）→ 側檔 `_local_catalog.md`，
+  有才寫、搬完自動移除。MEMORY.md 主表末尾僅留一行指標（退場說明＋怎麼搬），外部專案零本地負擔。
 
 寫進檔案的固定文字不走語言表，而是照 repo 追蹤的設定 `generated_files.language`（"en"／"zh-TW"，缺＝"en"）從下方 GENERATED_TEXT 選一組：同一個 repo 每台機器一致，多機同步才不會互相洗成不同語言；範疇名與卡名是資料，不翻。兩種語言的表頭讀端都認得。
 
@@ -326,8 +326,8 @@ def _subtree_all_legacy(node: _Node) -> bool:
 # en＝出廠；zh-TW＝繁中安裝既有的產生檔文字（逐字保留，重產才不會整份改寫）。
 GENERATED_TEXT = {
     "en": {
-        # 主表末尾指標（local atom 存在時）：人在任何環境讀 MEMORY.md 仍知本地範疇何在。
-        "local_pointer": "> Local categories (injected only under ~/.claude): the Lv1 root index is `_local_catalog.md`; drill down through each level's `_INDEX.md`.",
+        # 主表末尾指標（還有舊本地卡時）：本地區已退場，指出剩下的卡在哪、怎麼搬回核心範疇。
+        "local_pointer": "> Local categories (memory/_local/) are retired: the leftover cards are listed in `_local_catalog.md`; move each with `atom-set-realm.py set <name> --to-core --category <Lv1/Lv2>`.",
         "local_title": "Local Category Catalog (~/.claude only)",
         "hierarchical_note": (
             "> The hook injects atoms by trigger automatically. Category folders: `memory/<category>/`; drill down through each level's `_INDEX.md`. "
@@ -367,7 +367,7 @@ GENERATED_TEXT = {
         "level_children_header": "| Sub-level | Atoms | Drill down |",
     },
     "zh-TW": {
-        "local_pointer": "> 本地範疇（僅 ~/.claude 注入）Lv1 根索引見 `_local_catalog.md`，深層 drill 各層 `_INDEX.md`。",
+        "local_pointer": "> 本地範疇（memory/_local/）已退場：剩下的卡列在 `_local_catalog.md`，逐張用 `atom-set-realm.py set <卡名> --to-core --category <Lv1/Lv2>` 搬回核心範疇。",
         "local_title": "本地範疇 Catalog（~/.claude only）",
         "hierarchical_note": (
             "> Hook 依 trigger 自動注入 atom；範疇資料夾 `memory/<範疇>/`，深入各層 `_INDEX.md`；"

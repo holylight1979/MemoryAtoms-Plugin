@@ -227,12 +227,9 @@ from wg_atoms_forget import (  # noqa: E402,F401
 )
 from wg_atoms_realm import (  # noqa: E402,F401
     _autocapture_unconfirmed_from_text,
-    _is_atom_physical_rel,
     _is_unconfirmed_autocapture,
     _load_tool_module,
     _read_atom_excerpt,
-    _scan_doc_refs,
-    _sweep_realm_auto_migrate,
 )
 from wg_atoms_iterate import (  # noqa: E402,F401
     _self_iterate_atoms,

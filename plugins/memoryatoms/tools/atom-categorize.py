@@ -4,8 +4,9 @@
 把 index 裡的 atom 依對映表搬進範疇資料夾：
   memory/<slug>.md            → memory/<Lv1>[/<Lv2>]/<slug>.md      （"版控/Git"）
   _AIDocs/Failures/<slug>.md  → memory/Failures/<主題>/<slug>.md     （"Failures/驗證與實證"）
-  memory/… 或 _AIDocs/…       → memory/_local/<domain>/<slug>.md     （"local:MemDev"，委派 atom-set-realm）
   <proj>/.claude/memory/shared/<slug>.md → shared/<Lv1>[/<Lv2>]/     （--memory-dir，專案層；根＝shared/）
+  "local:<domain>" 目標（搬進本地區 memory/_local/）已退場：plan 列 error、apply 拒跑。還沒搬走的舊本地卡照樣能當來源
+  對映到核心範疇（等同 atom-set-realm set --to-core）。
 
 契約：
   - `_atom_index.json` 是唯一真相：atom 以 index path 定位，搬完 path 也只改 index（write_index，
@@ -14,11 +15,10 @@
     沙盒（保留名／字元集）。分不出、撞名、sidecar 落單一律列 error，plan 有任何 error 則 apply 拒跑。
   - `.md` 與 `.access.json` 用 lib.atom_access.move_atom_pair 原子同搬；apply 落 undo.json
     （sidecar 在 .gitignore，git 救不回，undo.json 是唯一反向依據）。
-  - 跨 realm（local:）委派 tools/atom-set-realm.py（本地樹 path 的唯一寫者）；undo 時為了
-    逐字還原原路徑，改走本工具的 move_atom_pair + write_index（不經 set_realm 的落點推導）。
-    憑證裡的本地卡舊位置（_AIDocs/_atoms/…）：卡已被 migrate-local 搬到新位置就照新位置找，還原也落新位置（本地卡只寫新位置）。
+  - undo 逐字還原原路徑（move_atom_pair + write_index）；原路徑落在已退場的本地區（memory/_local/、_AIDocs/_atoms/）
+    的那幾筆不還原、列 failed（卡留在核心範疇）。憑證裡的本地卡舊位置（_AIDocs/_atoms/…）：卡已搬到 memory/_local/ 就照那裡找。
   - 對映表格式（plans/core-categories.json）：
-      {"atoms": {slug: "版控/Git" | "Failures/驗證與實證" | "local:MemDev"},
+      {"atoms": {slug: "版控/Git" | "Failures/驗證與實證"},
        "reference_git_mv": {src_rel: dst_rel}}      ← 非 atom 參考文件，只列清單、不搬（S3 用 git mv）
     也接受扁平 {slug: target}（`_` 開頭鍵視為註解）。
   - `plan` 不給 --map 時，對根下未歸類 atom 用 taxonomy 詞庫（score_by_lexicon）出草案（proposed=true），
@@ -32,7 +32,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import io
 import json
 import sys
@@ -61,7 +60,7 @@ from lib.atom_locations import (  # noqa: E402
     FAILURES_ROOT_NAME, GLOBAL_MEMORY_DIR, LEGACY_FAILURES_DIR, LEGACY_LOCAL_ATOMS_DIR, LEGACY_LOCAL_ATOMS_REL,
     LOCAL_ATOMS_DIR, LOCAL_ATOMS_REL,
     is_flat_core_path, is_in_failures_path, is_legacy_failures_path, is_local_realm_path,
-    known_category_paths, local_realm_path_segments, normalize_domain_path, project_taxonomy_lv1,
+    known_category_paths, normalize_domain_path, project_taxonomy_lv1,
     validate_category_path,
 )
 from lib.atom_taxonomy import (  # noqa: E402
@@ -69,7 +68,6 @@ from lib.atom_taxonomy import (  # noqa: E402
 )
 
 _SOURCE = "tool:atom-categorize"
-_SET_REALM_FILE = _CODE_ROOT / "tools" / "atom-set-realm.py"
 DEFAULT_UNDO_DIR = CLAUDE_DIR / "plans"
 
 
@@ -146,13 +144,8 @@ def resolve_target(target: str, layout: Layout) -> Tuple[Optional[Dict[str, Any]
     raw = (target or "").strip().replace("\\", "/")
     if not raw:
         return None, "empty target"
-    if raw.startswith("local:"):
-        if not layout.is_global:
-            return None, "local: realm targets exist only in the global layer"
-        dom = raw[len("local:"):].strip("/ ")
-        if not dom:
-            return None, "local: needs a domain path (e.g. local:MemDev)"
-        return {"kind": "local", "domain": dom, "canon": f"local:{dom}"}, None
+    if raw.startswith("local:"):   # 本地區已退場：不收新卡，對映到它一律拒（訊息指正向通道）
+        return None, t("cli.atom_categorize.local_target_retired", target=raw)
     head, _, rest = raw.partition("/")
     if head.casefold() == FAILURES_ROOT_NAME.casefold():
         if not layout.is_global:
@@ -223,18 +216,6 @@ def build_plan(layout: Layout, atoms_map: Dict[str, str], refs: Dict[str, str]) 
             errors.append(f"{slug}: {err}")
             continue
         sidecar = access_sidecar_path(src).exists()
-        if resolved["kind"] == "local":
-            dom = resolved["domain"]
-            if is_local_realm_path(cur_rel):
-                cur_dom = "/".join(local_realm_path_segments(cur_rel))
-                if cur_dom.casefold() == dom.casefold():
-                    items.append({"action": "noop", "slug": slug, "from": cur_rel, "to": cur_rel,
-                                  "target": resolved["canon"]})
-                    continue
-                # local 內換子夾：也走 realm 動作（委派 set_realm，realm 不變、只換夾）
-            items.append({"action": "realm", "slug": slug, "from": cur_rel, "domain": dom,
-                          "target": resolved["canon"], "sidecar": sidecar})
-            continue
         dst = Path(resolved["dst_dir"]) / f"{slug}.md"
         new_rel = layout.rel(dst)
         if new_rel == cur_rel:
@@ -268,7 +249,7 @@ def build_plan(layout: Layout, atoms_map: Dict[str, str], refs: Dict[str, str]) 
                           "exists": (layout.claude_root / src_rel).exists(),
                           "cmd": f'git mv "{src_rel}" "{dst_rel}"'})
 
-    counts = {"move": 0, "realm": 0, "noop": 0}
+    counts = {"move": 0, "noop": 0}
     for it in items:
         counts[it["action"]] = counts.get(it["action"], 0) + 1
     return {
@@ -306,15 +287,6 @@ def propose_map(layout: Layout) -> Dict[str, Any]:
 
 
 # ─── 執行 ────────────────────────────────────────────────────────────────────
-
-
-def _load_set_realm():
-    spec = importlib.util.spec_from_file_location("atom_set_realm", _SET_REALM_FILE)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {_SET_REALM_FILE}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _entry(layout: Layout, slug: str) -> Dict[str, Any]:
@@ -357,38 +329,19 @@ def _write_undo(path: Path, layout: Layout, entries: List[Dict[str, Any]]) -> No
 def apply_plan(layout: Layout, plan: Dict[str, Any], undo_file: Path) -> Dict[str, Any]:
     done: List[Dict[str, Any]] = []
     failures: List[str] = []
-    warnings: List[str] = []  # set_realm 照搬但有話要說（例：ENTRY_BOUND_STAYS_CORE），原樣帶出
-    set_realm_mod = None
     for it in plan["items"]:
         if it["action"] == "noop":
             continue
         try:
-            if it["action"] == "move":
-                moved = _move_and_reindex(layout, it["slug"], it["from"], it["to"], "categorize_move")
-                done.append({"action": "move", "slug": it["slug"], "from": it["from"], "to": it["to"],
-                             "sidecar_moved": moved})
-            else:  # realm → atom-set-realm（本地樹 path 唯一寫者）
-                if set_realm_mod is None:
-                    set_realm_mod = _load_set_realm()
-                res = set_realm_mod.set_realm(it["slug"], domain=it["domain"])
-                if not res.get("ok"):
-                    raise RuntimeError(f"{it['slug']}: atom-set-realm failed: {res.get('error')}")
-                if res.get("noop"):
-                    continue
-                if res.get("warning"):
-                    warnings.append(res["warning"])
-                _audit_log({"audit_id": _gen_audit_id(), "ts": _now(), "op": "categorize_move",
-                            "source": _SOURCE, "slug": it["slug"], "from_path": res["from"],
-                            "to_path": res["to"], "sidecar_moved": res.get("sidecar_moved"),
-                            "via": "tool:atom-set-realm"})
-                done.append({"action": "realm", "slug": it["slug"], "from": res["from"], "to": res["to"],
-                             "sidecar_moved": res.get("sidecar_moved")})
+            moved = _move_and_reindex(layout, it["slug"], it["from"], it["to"], "categorize_move")
+            done.append({"action": "move", "slug": it["slug"], "from": it["from"], "to": it["to"],
+                         "sidecar_moved": moved})
         except (OSError, RuntimeError) as e:
             failures.append(str(e))
             break  # 半途失敗：停、落 undo（已做的可反向）、回報
     if done:
         _write_undo(undo_file, layout, done)
-    return {"applied": len(done), "failed": failures, "warnings": warnings,
+    return {"applied": len(done), "failed": failures,
             "undo_file": str(undo_file) if done else None,
             "validate_errors": validate_index(layout.memory_dir)}
 
@@ -413,6 +366,9 @@ def undo_apply(layout: Layout, undo_payload: Dict[str, Any], dry_run: bool) -> D
             src = layout.claude_root / cur_rel
         if not src.exists():
             failures.append(f"{slug}: expected at {cur_rel} (not found; already reverted?)")
+            continue
+        if layout.is_global and is_local_realm_path(back_rel):   # 本地區已退場：不把卡搬回去，留在核心範疇
+            failures.append(t("cli.atom_categorize.undo_local_retired", slug=slug, back=back_rel, cur=cur_rel))
             continue
         if (layout.claude_root / back_rel).exists():
             failures.append(f"{slug}: original path occupied: {back_rel}")

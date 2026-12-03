@@ -20,7 +20,7 @@ from wg_core import (
 )
 import i18n  # lib/（wg_core 已放進 sys.path）：給人看的提示走語言表
 from wg_atoms import (
-    _self_iterate_atoms, _trigger_incremental_index, _sweep_realm_auto_migrate,
+    _self_iterate_atoms, _trigger_incremental_index,
 )
 from wg_extraction import _spawn_extract_worker
 from wg_session_checks import _detect_atom_conflicts
@@ -315,18 +315,6 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
     except Exception as e:
         print(f"Self-iteration error: {e}", file=sys.stderr)
 
-    # V5+ Realm 維度：自動歸類 sweep（高信心 core→local；永不靜默，下個 SessionStart 提示）
-    try:
-        realm_moved = _sweep_realm_auto_migrate(config)
-        if realm_moved:
-            for m in realm_moved:
-                print(
-                    f"[realm] auto-migrated {m['slug']} → local/{m['domain']} "
-                    f"({m['from']} → {m['to']})",
-                    file=sys.stderr,
-                )
-    except Exception as e:
-        print(f"[realm] auto-migrate sweep error: {e}", file=sys.stderr)
 
     try:
         edit_counts = state.get("edit_counts", {})
@@ -341,8 +329,6 @@ def handle_session_end(input_data: Dict[str, Any], config: Dict[str, Any]) -> No
     except Exception as e:
         print(f"Over-engineering metrics error: {e}", file=sys.stderr)
 
-    import wg_atoms_local_migrate   # 本地卡舊位置收尾（舊位置有卡才動、有搬才印一行；例外模組自己接住，寫回 state 前跑）
-    wg_atoms_local_migrate.run_session_end(session_id, state)
 
     cwd = state.get("session", {}).get("cwd", "")
     staging_dir = resolve_staging_dir(cwd)

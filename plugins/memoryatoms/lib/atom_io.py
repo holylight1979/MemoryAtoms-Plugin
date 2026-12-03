@@ -33,10 +33,10 @@ from .atom_spec import (
 )
 from .atom_locations import (
     CLAUDE_DIR, GLOBAL_MEMORY_DIR, FAILURES_DIR,
-    is_failures_routed_title, failures_write_target, local_write_target,
+    is_failures_routed_title, failures_write_target,
     atom_search_roots, locate_existing_atom, project_subdir_target,
     core_write_target, failures_topic_target, project_category_target,
-    find_separator_variant, classify_realm, ENTRY_BOUND_STAYS_CORE, entry_bound_ids,
+    find_separator_variant,
 )
 from .atom_taxonomy import gate_enabled as _taxonomy_gate_enabled
 from .narrative_date import narrative_date_error
@@ -63,7 +63,7 @@ VALID_SOURCES = frozenset({
     "hook:user-extract",
     "hook:extract-worker",
     "tool:atom-move",
-    "tool:atom-set-realm",  # Realm 維度：core⇄local 範疇搬移（本地樹 memory/_local/ path 唯一寫者）
+    "tool:atom-set-realm",  # 舊本地卡（memory/_local/，更早的 _AIDocs/_atoms/）搬回核心範疇；本地區已退場，只出不進
     "tool:atom-categorize",  # 核心層批次歸類搬遷（memory/<範疇>/、memory/Failures/<主題>/；plan/apply/undo）
     "tool:conflict-review",  # _pending_review 核可 → shared/<Lv1>/ 落地 + index upsert
     "tool:atom-health-check",  # atom 健康診斷 / 反向參照修補
@@ -380,46 +380,7 @@ def _is_under(path: Path, root: Path) -> bool:
     return p == r or r in p.parents
 
 
-def _dirs_under(root: Path) -> set:
-    try:
-        return {p for p in root.rglob("*") if p.is_dir()}
-    except OSError:
-        return set()
-
-
 def _resolve_target(
-    scope: str,
-    project_cwd: Optional[str],
-    role: Optional[str],
-    user: Optional[str],
-    audience: Optional[List[str]],
-    force_global: bool,
-    create_dirs: bool = True,
-    **kw,
-) -> Dict[str, Any]:
-    """落點裁決入口。create_dirs=False（dry_run）：算完落點後把途中新建的空目錄收回，
-    否則預覽會在專案樹留下空的範疇資料夾（落點計算沿途的 *_target helper 都會 mkdir-p）。"""
-    if create_dirs:
-        return _resolve_target_impl(scope, project_cwd, role, user, audience, force_global, **kw)
-    roots = [GLOBAL_MEMORY_DIR]   # 本地卡落點 memory/_local/ 在 memory 底下，已涵蓋；舊址 _AIDocs/_atoms/ 不再寫入
-    proj_root = _find_project_root(project_cwd)
-    if proj_root is not None:
-        roots.append(proj_root / ".claude")
-    before = {r: (_dirs_under(r) if r.is_dir() else None) for r in roots}
-    result = _resolve_target_impl(scope, project_cwd, role, user, audience, force_global, **kw)
-    for r, had in before.items():
-        if not r.is_dir():
-            continue
-        created = [r] + list(_dirs_under(r)) if had is None else [p for p in _dirs_under(r) if p not in had]
-        for d in sorted(created, key=lambda p: len(p.parts), reverse=True):
-            try:
-                d.rmdir()          # 只刪空目錄；非空代表本來就有東西，rmdir 會失敗、略過
-            except OSError:
-                pass
-    return result
-
-
-def _resolve_target_impl(
     scope: str,
     project_cwd: Optional[str],
     role: Optional[str],
@@ -436,7 +397,12 @@ def _resolve_target_impl(
     cross_project: bool = False,
     secret: bool = False,
 ) -> Dict[str, Any]:
-    """回傳 {dir, base, index_dir, index_root, search_roots, scope_label, category, routed_to_*, error}。
+    """落點裁決入口。回傳 {dir, base, index_dir, index_root, search_roots, scope_label, category, routed_to_*, error}。
+
+    只算路徑、零副作用：不建資料夾（落點資料夾在落檔那一刻由 write_text_lf 建），dry_run／locate 預覽不留空殼。
+
+    realm="local"（本地區 memory/_local/）已退場：任何 scope 帶它一律拒，訊息指正向通道
+    （記憶系統自身的知識 → scope=global、domain=cc-memory/<子題>；開發歷程 → _AIDocs/DevHistory/）。
 
     enforce_cwd_scope（MCP 寫入路徑開）：scope=global 但 project_cwd 落在某專案 root（非
     ~/.claude）→ 拒——專案內寫全域知識用 scope=shared；force_global 逃生門。程式寫手
@@ -454,11 +420,11 @@ def _resolve_target_impl(
     gate 關（遷移期／專案過渡）→ 退回扁平舊落點。role/personal/_pending_review 路由不受閘影響。
 
     對拍 server.js:777 resolveMemDir + 1095-1101 sensitive audience routing。
-    V5+ 擴展（皆 global scope 內疊加，與 scope 正交）：
-      - feedback- 標題 → memory/Failures/<主題>/（routed_to_failures）
-      - realm=local → memory/_local/<domain>/（routed_to_local；realm 由 path 推導，不存欄位）
-    兩者索引皆仍在 memory/_atom_index.json（index_root=CLAUDE_DIR，單一來源）。
+    V5+ 擴展（global scope 內疊加，與 scope 正交）：
+      - feedback- 標題 → memory/Failures/<主題>/（routed_to_failures；索引仍在 memory/_atom_index.json）
     """
+    if realm == "local":
+        return {"error": i18n.t("hook.atom_io.realm_local_retired")}
     if force_global:
         scope = "global"
 
@@ -483,8 +449,8 @@ def _resolve_target_impl(
                     "at one moment, an unverified guess), write no card; split a card that mixes layers."}
 
     if scope == "global":
-        # global 的物理居所（memory/，含 Failures/ 與本地樹 _local/；相容期舊址 _AIDocs/Failures/、_AIDocs/_atoms/）一律
-        # 全納入定位範圍，不隨 create 落點縮窄——否則 realm/domain 給錯（或沒給）的
+        # global 的物理居所（memory/，含 Failures/；舊址 _AIDocs/Failures/ 與還沒搬走的舊本地卡 _local/、_AIDocs/_atoms/）一律
+        # 全納入定位範圍，不隨 create 落點縮窄——否則 domain 給錯（或沒給）的
         # append/replace 會在錯的子樹找檔。對拍 server.js append/replace 的 find-fallback。
         global_roots = atom_search_roots()
         common = {
@@ -501,15 +467,12 @@ def _resolve_target_impl(
             if target is None:
                 target = failures_write_target()
             return {**common, **target, "routed_to_failures": True}
-        if realm == "local":
-            return {**common, **local_write_target(domain), "routed_to_local": True}
         target = None
         if domain or gate:
             target, err = core_write_target(domain, allow_new_category)
             if err and gate:
                 return {"error": err}
         if target is None:
-            GLOBAL_MEMORY_DIR.mkdir(parents=True, exist_ok=True)
             target = {
                 "dir": GLOBAL_MEMORY_DIR, "base": GLOBAL_MEMORY_DIR,
                 "index_dir": GLOBAL_MEMORY_DIR, "index_root": CLAUDE_DIR,
@@ -611,7 +574,6 @@ def _resolve_target_impl(
             target_dir = target["dir"]
             category = target["category"]
 
-    target_dir.mkdir(parents=True, exist_ok=True)
     return {
         "dir": target_dir, "base": base,
         "index_dir": base, "index_root": base.parent,
@@ -1321,14 +1283,17 @@ def check_supersedes(
     index_dir: Path,
     index_root: Optional[Path] = None,
     search_roots: Optional[Iterable[Path]] = None,
+    self_path: Optional[Path] = None,
 ) -> Optional[str]:
     """Supersedes 寫前檢查（py 單源；js 不自算）。回錯誤文字或 None。
 
-    每個目標須：在可見索引（同層 → 全域）解析得到實體檔；≠ 自身；非核心保護名
-    （is_core_protected_atom：核心 atom 只能 append，不得被取代後失去注入；個人層 personal/<user>/ 的卡除外）；
+    每個目標須：在可見索引（同層 → 全域）解析得到實體檔；≠ 自身；目標是根層核心卡
+    （is_core_protected_atom：核心保護名且住在根層全域層、不在個人層）時，新卡 self_path 也要在根層全域層——
+    個人層、專案層的新卡不能讓所有人都收的核心卡停止注入；沒給 self_path 當作不在根層（保守）。
+    個人層、專案層的同前綴卡不算核心卡，照一般規則可取代。
     沿目標既有 Supersedes 鏈遞迴不得回到自身（互相取代會讓兩顆都不注入＝互滅）。
     """
-    from .atom_locations import core_protected_source, is_core_protected_atom
+    from .atom_locations import core_protected_source, is_core_protected_atom, is_core_protected_location
     if core_protected_source() != "json":
         # 清單沒載入，判不出「非核心」；取代是破壞性（舊顆停止注入）→ 拒
         return ("supersedes: core-protected list not loaded (realm-lexicon.json missing or invalid) "
@@ -1337,6 +1302,7 @@ def check_supersedes(
     index_root = Path(index_root) if index_root else index_dir.parent
     roots = _supersedes_search_roots(index_dir, search_roots)
     self_key = slugify(self_slug)
+    self_in_root = self_path is not None and is_core_protected_location(self_path, memory_dir=GLOBAL_MEMORY_DIR)
     seen_targets = set()
     for raw in targets:
         if not str(raw or "").strip():
@@ -1349,12 +1315,11 @@ def check_supersedes(
             return f"supersedes: {target!r} is the atom itself (self-reference)"
         path = _resolve_supersedes_target(target, index_dir=index_dir, index_root=index_root,
                                           search_roots=roots)
-        if is_core_protected_atom(target, path, memory_dir=index_dir):  # 找不到檔時照名字判
-            return (f"supersedes: {target!r} is a core-protected atom — it cannot be superseded; "
-                    "append to it instead")
         if path is None:
             return (f"supersedes: target {target!r} not found in the visible index "
                     f"(index_dir={index_dir}) — write it first or fix the name")
+        if not self_in_root and is_core_protected_atom(target, path, memory_dir=GLOBAL_MEMORY_DIR):
+            return i18n.t("hook.atom_io.supersedes_core_root_only", name=target)
         # 沿既有鏈走：target → 它的 Supersedes → … 回到自身即循環
         chain = [target]
         visited = {target}
@@ -1569,15 +1534,15 @@ def write_atom(
     """寫入 atom 的唯一入口。對拍 server.js:1065 toolAtomWrite byte-identical。
 
     Required: title, scope, confidence, triggers, knowledge, mode, source
-    domain（mode=create 必填於 scope=global 非 local／feedback- 標題／scope=shared）：
-    「層根下的 <Lv1>[/<Lv2>]」範疇路徑（正名／slug／別名皆可，snap 回正名）；
-    realm="local" 時則是 memory/_local/ 下的階層 domain。缺或未知 Lv1 → 拒寫並列出
+    domain（mode=create 必填於 scope=global／feedback- 標題／scope=shared）：
+    「層根下的 <Lv1>[/<Lv2>]」範疇路徑（正名／slug／別名皆可，snap 回正名）。缺或未知 Lv1 → 拒寫並列出
     全部 Lv1；allow_new_category=True 才准開新 Lv1（仍受保留名／字元集約束）。
+    realm="local"（本地區）已退場，帶了一律拒寫（_resolve_target）。
     本函式永不自動分類（source 為 mcp 時 AI 必給；程式寫手在呼叫前自行 classify_category）。
     append/replace 忽略 domain（既有檔由 index 定位），給了只 stderr 提示不阻斷。
     subdir（選填，僅 scope=shared）：create 分區根改 `<memory root>/<subdir>/`，範疇落其下。
     supersedes（create/replace）三態：None → replace 保留既有檔頭的 Supersedes 行（create 不輸出）；
-    [] → 清除；非空 → 經 check_supersedes（可解析／非自指／無循環／非核心保護名）後替換。
+    [] → 清除；非空 → 經 check_supersedes（可解析／非自指／無循環／根層核心卡只准根層全域層新卡取代）後替換。
     provenance（渲染 `- Source:`）／depends（渲染 `- Depends:`）：create 給了才輸出；
     replace None → 保留既有檔頭該行（同 Author 規則），給了（含空）→ 替換；append 不動檔頭。
     """
@@ -1626,9 +1591,19 @@ def write_atom(
             print(f"[atom_io] {err}", file=sys.stderr)
             return WriteResult(ok=False, audit_id=audit_id, error=err, extra={"blocked": "sensitive"})
 
+    # ── 自動寫卡閘（lib/auto_write_gate；所有 mode 都問，skip_gate 跳不過）──
+    # 程式自動寫的卡（source 是 hook:／tool:／server:）：create 要落點層在（專案沒有記憶層就不寫、不退回根層），
+    # create／replace 的觸發詞拿掉日常字與別張卡名、全被拿掉就不寫。手寫（mcp）原樣放行。
+    from .auto_write_gate import check as _auto_write_check
+    auto = _auto_write_check(source, mode=mode, title=title, triggers=triggers, project_cwd=project_cwd,
+                             scope="global" if force_global else scope)
+    if not auto.ok:
+        return WriteResult(ok=False, audit_id=audit_id, error=auto.error, extra={"blocked": auto.blocked})
+    triggers = auto.triggers
+
     # ── Realm gate：專案專屬內容不得落 global（所有 mode；skip_gate 跳不過）──
-    # 裁決在 lib/realm_gate.py 單源；cwd 缺（純程式寫手無 session 脈絡）或 cwd∈~/.claude
-    # → 閘不啟動。force_global 為 migration／測試逃生門。
+    # 裁決在 lib/realm_gate.py 單源。cwd 在專案裡 → 掃該專案的專名＋已登記專案名；cwd 在資料根（或缺 cwd：
+    # 純程式寫手無 session 脈絡）→ 沒有「目前專案」可掃，照樣掃已登記專案的名字與路徑。force_global 為 migration／測試逃生門。
     if scope == "global" and not force_global:
         from .realm_gate import check_global_write
         gate_err = check_global_write(project_cwd, title=title, triggers=triggers,
@@ -1637,14 +1612,14 @@ def write_atom(
             return WriteResult(ok=False, audit_id=audit_id, error=gate_err)
 
     # ── Resolve target dir ──
-    if mode in ("append", "replace") and domain and realm != "local":
+    if mode in ("append", "replace") and domain:
         # 可觀測性鐵律：忽略但要告知（既有檔靠 index 定位，domain 不改落點）
         print(f"[atom_io] mode={mode}: domain={domain!r} ignored (existing atom located via index)",
               file=sys.stderr)
     resolved = _resolve_target(scope, project_cwd, role, user, audience, force_global,
                                title=title, realm=realm, domain=domain, subdir=subdir,
                                mode=mode, allow_new_category=allow_new_category,
-                               cross_project=cross_project, secret=secret, create_dirs=not dry_run)
+                               cross_project=cross_project, secret=secret)
     if resolved.get("error"):
         return WriteResult(ok=False, audit_id=audit_id, error=resolved["error"])
     # 本人跨專案 personal 也住根層（~/.claude/memory/personal/），同受 realm gate；secret 不共享，提到專案名不要緊
@@ -1665,7 +1640,7 @@ def write_atom(
     index_root = resolved["index_root"]
 
     # append/replace 的實體檔可能不在扁平落點（專案 projects/<X>/、shared/<Domain>/、
-    # local realm memory/_local/<domain>/、相容期舊址 _AIDocs/_atoms/）→ 索引優先、rglob 為輔定位。
+    # 還沒搬走的舊本地卡 memory/_local/<domain>/、_AIDocs/_atoms/）→ 索引優先、rglob 為輔定位。
     # create 反向使用同一定位：同 slug 已存在於子夾 → 拒絕（否則會叉出重複 atom
     # 並讓索引 path 蹍掉舊檔）；不改 create 落點本身。
     if mode in ("append", "replace", "create") and not file_path.exists():
@@ -1705,6 +1680,7 @@ def write_atom(
             sup_err = check_supersedes(
                 supersedes_final, self_slug=slug, index_dir=resolved["index_dir"],
                 index_root=index_root, search_roots=resolved.get("search_roots") or [],
+                self_path=file_path,
             )
             if sup_err:
                 return WriteResult(ok=False, audit_id=audit_id, error=sup_err)
@@ -1768,6 +1744,7 @@ def write_atom(
             sup_err = check_supersedes(
                 supersedes_final, self_slug=slug, index_dir=resolved["index_dir"],
                 index_root=index_root, search_roots=resolved.get("search_roots") or [],
+                self_path=file_path,
             )
             if sup_err:
                 return WriteResult(ok=False, audit_id=audit_id, error=sup_err)
@@ -1872,22 +1849,6 @@ def write_atom(
                               "supersedes": supersedes_final})
 
 
-def auto_local_enabled(config: Optional[Dict[str, Any]] = None) -> bool:
-    """自動歸本地（設定 realm.auto_migrate）開著沒。管三條自動路：建 global 卡沒帶 realm 時照詞表判 local（locate_atom）、
-    使用者決策萃取照詞表判（hooks/user-extract-worker.py）、SessionEnd 搬移掃描（hooks/wg_atoms_realm.py 同鍵同預設自己讀）。
-    只有明寫 true 才開；沒寫、設定缺或壞都算關（缺設定時錯的方向要是「不自動藏卡」）。出廠設定（安裝版、插件版同一份
-    workflow/config.json）寫 false：本地卡只在資料根底下與記憶系統原始碼樹裡想得起來，自動歸過去等於收進想不起來的角落；要開的版本自己明寫 true。
-    手動 realm=local、tools/atom-set-realm.py、refile 不看這個開關。config 沒給就讀資料根的分層設定（插件版墊出廠兩層）。"""
-    if config is None:
-        try:
-            from .edition import layered_config
-            config = layered_config(CLAUDE_DIR / "workflow" / "config.json")
-        except Exception:  # noqa: BLE001 — 設定讀不了 → 照沒寫（關）
-            config = {}
-    realm_cfg = config.get("realm") if isinstance(config, dict) else None
-    return bool((realm_cfg if isinstance(realm_cfg, dict) else {}).get("auto_migrate", False))
-
-
 def locate_atom(
     title: str,
     scope: str = "shared",
@@ -1908,56 +1869,31 @@ def locate_atom(
     secret: bool = False,
     entry: Optional[List[str]] = None,
 ) -> WriteResult:
-    """atom 落點與定位的**唯一裁決者**（唯讀；只 mkdir 落點）。MCP js 端 create/append/
+    """atom 落點與定位的**唯一裁決者**（唯讀、零副作用：不建資料夾，落檔那一刻才建）。MCP js 端 create/append/
     replace/promote/edit_meta 一律先問這裡，js 不自算任何路徑。
 
     回 WriteResult：
       ok=True, path=None ⇒ 既有檔不存在（create 可落；append/replace 給 not-found）
-      ok=True, path=<檔> ⇒ 既有檔（含子夾／local realm／失敗家族）
-      ok=False ⇒ 撞名／scope 或 cwd 解析錯／範疇閘拒寫／分隔符變體撞名（error 已含說明）
+      ok=True, path=<檔> ⇒ 既有檔（含子夾／失敗家族／還沒搬走的舊本地卡）
+      ok=False ⇒ 撞名／scope 或 cwd 解析錯／範疇閘拒寫／realm=local（已退場）／分隔符變體撞名（error 已含說明）
     extra（js 照用、不重算）：
       target_dir, category, base_dir, index_dir, index_root, scope_label, slug,
       rel_path（既有檔）／create_rel_path（新檔相對 index_root），
-      routed_to_failures / routed_to_pending / routed_to_local, realm, domain,
-      auto_realm（scope=global、realm 未給時由 classify_realm 判 local 的命中詞），
-      realm_hold（同條件下卡帶 entry → ENTRY_BOUND_STAYS_CORE 留 core：{rule, entry, would}；
-      帳由 create_atom 落檔成功後寫，dry-run 與被擋下的建卡不留帳）、
-      dedupe_local（寫入閘去重要不要比本地層：自動歸本地開著、或這張的落點就是本地才比）。
+      routed_to_failures / routed_to_pending, realm, domain,
+      dedupe_local（寫入閘去重要不要比舊本地層：一律 False，本地區退場、新卡不往那裡併）。
+    entry 留著收舊呼叫端的參數（自動歸本地退場前用來判 Entry 綁定），不影響落點。
     """
     audit_id = _gen_audit_id()
     if scope == "project":
         scope = "shared"
     slug = slugify(title)
-    auto_realm: Optional[List[str]] = None
-    realm_hold: Optional[Dict[str, Any]] = None
-    rc: Dict[str, Any] = {}
-    auto_local = auto_local_enabled()   # 關著：不替人判 local（詞表缺也不擋），寫入閘去重也不比本地層（落點本身是本地時才比）
-    if scope == "global" and realm is None and not is_failures_routed_title(title) and auto_local:
-        # 自動 realm（core 全專案注入／local 只在 ~/.claude）：安全預設 core，核心保護硬擋。
-        try:
-            rc = classify_realm(slug, triggers or [])
-        except Exception:  # noqa: BLE001 — 分類器故障 → 維持 core
-            rc = {}
-        if rc.get("realm") == "disabled" and mode == "create":   # 詞表沒載入：判不出就不替人判，開場紅字已講怎麼補
-            from .i18n import t
-            return WriteResult(ok=False, audit_id=audit_id, error=t("hook.atom_io.realm_off"))
-    lex_local = bool(rc.get("realm") == "local" and rc.get("domain") and not rc.get("protected"))
-    entry_ids = entry_bound_ids({"entry": entry}) if lex_local else []
-    if entry_ids:  # ENTRY_BOUND_STAYS_CORE：綁 Entry 的判準卡建卡就留 core，不照詞庫落 local
-        realm_hold = {"rule": ENTRY_BOUND_STAYS_CORE, "entry": entry_ids, "would": f"lex:{rc['domain']}"}
-    elif lex_local:
-        realm = "local"
-        if not domain:
-            domain = rc["domain"]
-        auto_realm = list(rc.get("matched") or [])
     resolved = _resolve_target(scope, project_cwd, role, user, audience, force_global,
                                title=title, realm=realm, domain=domain, subdir=subdir,
                                mode=mode, allow_new_category=allow_new_category,
                                enforce_cwd_scope=enforce_cwd_scope,
                                cross_project=cross_project, secret=secret)
     if resolved.get("error"):
-        hint = i18n.t("hook.atom_io.entry_bound_hint", tag=ENTRY_BOUND_STAYS_CORE, would=realm_hold['would']) if realm_hold else ""
-        return WriteResult(ok=False, audit_id=audit_id, error=resolved["error"] + hint)
+        return WriteResult(ok=False, audit_id=audit_id, error=resolved["error"])
 
     index_root = resolved["index_root"]
     file_path = resolved["dir"] / f"{slug}.md"
@@ -1972,11 +1908,10 @@ def locate_atom(
         "create_rel_path": create_rel,
         "routed_to_failures": bool(resolved.get("routed_to_failures")),
         "routed_to_pending": bool(resolved.get("routed_to_pending")),
-        "routed_to_local": bool(resolved.get("routed_to_local")),
         "personal_global": bool(resolved.get("personal_global")),
-        "realm": "local" if resolved.get("routed_to_local") else ("global" if scope == "global" else None),
-        "domain": domain, "auto_realm": auto_realm, "realm_hold": realm_hold,
-        "dedupe_local": bool(auto_local or resolved.get("routed_to_local")),
+        "realm": "global" if scope == "global" else None,
+        "domain": domain,
+        "dedupe_local": False,
     }
     if not file_path.exists():
         found, loc_err = locate_existing_atom(

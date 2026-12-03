@@ -569,8 +569,8 @@ def in_memory_system_source_tree(cwd: str) -> bool:
 
 
 def local_cards_recalled_at(cwd: str) -> bool:
-    """本地卡（realm=local）在這個 cwd 想不想得起來。注入候選池、向量本地層、開場本地目錄指標、收割擋的
-    「記憶系統開發面 → realm=local」提示都問這一支，判法才一致。
+    """還沒搬走的舊本地卡（realm=local，本地區已退場、不收新卡）在這個 cwd 想不想得起來。注入候選池、向量本地層、
+    收割擋的「記憶系統自身的知識 → global＋cc-memory」提示都問這一支，判法才一致。
 
     想得起來的地方＝開發記憶系統的地方：資料根底下（含本身），或記憶系統的原始碼樹裡（in_memory_system_source_tree）。
     插件版只認資料根：插件只出廠記憶本體，插件使用者的行為照舊。"""

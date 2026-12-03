@@ -2,7 +2,7 @@
 handlers/session_start_project.py — SessionStart 的專案根、組織層與開場指標行
 
 做什麼：產生跟「這個專案／這台機器的記憶層」有關的開場行：專案根宣告與認領引導、
-專案還沒有記憶層的初始化提示、尚未依 scope 整理的提示、組織層狀態與接入引導、_AIDocs 與本地範疇索引指標、
+專案還沒有記憶層的初始化提示、尚未依 scope 整理的提示、組織層狀態與接入引導、_AIDocs 指標、還有舊本地卡時的搬移提示、
 無部位表專案的 scaffold 提示。
 誰叫它：handlers/session_start.py 的 handle_session_start（開場前段與新 session 分支）。
 """
@@ -14,7 +14,6 @@ from typing import Any, Dict, List
 from wg_core import (
     CLAUDE_DIR, CODE_DIR, MEMORY_DIR,
     _atom_debug_error,
-    local_cards_recalled_at,
     find_vcs_root, is_transient_project_root,
     load_config, load_org_local,
 )
@@ -54,21 +53,26 @@ def _aidocs_opening_lines(aidocs_entries, project_root) -> List[str]:
     return []
 
 
-def _local_catalog_lines(cwd: str) -> List[str]:
-    """本地範疇 catalog 一行指標（只在本地卡想得起來的地方：資料根底下或記憶系統原始碼樹裡；整張表要用再 Read）。
-
-    core catalog 走 CLAUDE.md @import memory/MEMORY.md；本地範疇明細在側檔 memory/_local_catalog.md（資料根那份）。
-    fail-safe：缺檔／想不起本地卡的地方 → []（local atom 仍走 trigger 注入）。
-    """
+def _local_retired_lines() -> List[str]:
+    """本地區（memory/_local/，更早的舊位置 _AIDocs/_atoms/）已退場：根層索引還登記著落在那裡的卡 → 開場一行正向提示
+    （每張用 atom-set-realm set --to-core --category 搬回核心範疇，搬完 sync-atom-index --rebuild）。
+    兩個資料夾都不在（絕大多數機器）只花兩次 stat、回 []；在才讀索引數卡，數到 0 也回 []。
+    不看 cwd：舊卡是這台機器的狀態，在哪裡開場都提示，搬完就不再出現。任何錯誤 → []＋debug log（開場不能壞）。"""
     try:
-        if not local_cards_recalled_at(cwd):
+        from atom_locations import LEGACY_LOCAL_ATOMS_DIR, LOCAL_ATOMS_DIR, is_local_realm_path
+        if not (LOCAL_ATOMS_DIR.is_dir() or LEGACY_LOCAL_ATOMS_DIR.is_dir()):
             return []
-        lc = MEMORY_DIR / "_local_catalog.md"
-        if not lc.exists():
+        from atom_index_json import load_atom_index_json
+        count = sum(1 for a in load_atom_index_json(MEMORY_DIR).get("atoms", [])
+                    if isinstance(a, dict) and is_local_realm_path(str(a.get("path") or "")))
+        if not count:
             return []
-        return [i18n.t("hook.session_start_project.local_catalog", path=lc.as_posix())]
+        tools = CODE_DIR / "tools"
+        return [i18n.t("hook.session_start_project.local_retired", count=count,
+                       move=paste_command(tools / "atom-set-realm.py", "set", "<name>", "--to-core", "--category", "<Lv1/Lv2>"),
+                       rebuild=paste_command(tools / "sync-atom-index.py", "--rebuild"))]
     except Exception as e:  # noqa: BLE001
-        _atom_debug_error("realm:local_catalog_inject", e)
+        _atom_debug_error("realm:local_retired_hint", e)
         return []
 
 

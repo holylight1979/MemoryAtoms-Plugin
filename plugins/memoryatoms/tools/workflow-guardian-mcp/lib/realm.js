@@ -50,12 +50,13 @@ function projectSlugOf(memBase) {
 }
 
 /** 去重只比「寫入者能 append 到」的層：
- *  global → global + ~/.claude 本地 atom
+ *  global → global（＋還沒搬走的舊本地 atom 層，只在 localLayer=true 時）
  *  shared → 再加 shared:<slug>；role → 再加 role:<slug>:<role>；personal → 再加 personal:<slug>:<user>
  *  personal 跨專案（personalGlobal）→ global + personal:global:<user>
  *  別的專案、別人的 personal 層一律不比（比到了也不能 append 過去，只會卡死寫入）。
- *  localLayer=false（py locate 的 dedupe_local：自動歸本地關著、這張也不落本地）→ 不比本地層：
- *  本地卡只在資料根底下與記憶系統原始碼樹裡想得起來，宣告 same 會把新知識併進想不起來的卡。 */
+ *  localLayer=false（py locate 的 dedupe_local；本地區已退場，py 一律回 false）→ 不比本地層：
+ *  舊本地卡只在資料根底下與記憶系統原始碼樹裡想得起來，宣告 same 會把新知識併進想不起來的卡。
+ *  預設 true 只為接舊 py（沒有這欄）。 */
 function dedupLayersFor(scope, memBase, { role, user, personalGlobal, localLayer = true } = {}) {
   if (scope === "org") {
     // 組織層寫入：只比 global 與組織 shared 層（memBase＝<org_root>/.claude/memory）

@@ -34,10 +34,8 @@ from wg_core import (
     cwd_to_project_slug,
     get_transcript_path,
     resolve_failures_dir,
-    find_project_root,
     CLAUDE_DIR,
     CODE_DIR,
-    MEMORY_DIR,
 )
 from wg_extraction import classify_extracted_item
 
@@ -46,8 +44,12 @@ import i18n  # lib/：給人看的提示走語言表
 _LIB_PARENT = str(Path(__file__).resolve().parents[1])
 if _LIB_PARENT not in sys.path:
     sys.path.insert(0, _LIB_PARENT)
-from lib.atom_io import build_atom_content, narrative_date_error, write_raw, write_sensitive_pending  # noqa: E402
+from lib.atom_io import narrative_date_error, write_atom, write_raw, write_sensitive_pending  # noqa: E402
 from lib.atom_spec import slugify  # noqa: E402
+from lib.auto_write_gate import (  # noqa: E402  自動寫卡閘：落點層在不在、觸發詞乾不乾淨（單一來源）
+    LAYER_NONE, LAYER_ROOT, auto_write_layer, check as auto_write_check, no_layer_line,
+)
+from lib.identity import current_user  # noqa: E402
 from lib.sensitive_gate import sensitive_words, write_fields_text  # noqa: E402
 
 WORKFLOW_DIR = CLAUDE_DIR / "workflow"
@@ -520,94 +522,131 @@ def _per_turn_writeback(ctx: dict, result: dict) -> None:
 
 # ─── Session-end writeback: flush knowledge → [臨] atoms ──────────────────────
 #
-# 補長期缺口：session_end 深度萃取算完即丟、knowledge_queue 從未落地成 atom
-# （見上方 _per_turn_writeback 註解「per_turn appends to knowledge_queue for later
-# session_end processing」——那個 processing 從沒實作）。此處補完：把本 session
-# 累積的 queue + session_end 全文萃取，過品質閘後寫成 global personal [臨] atom，
-# 全自動、不問使用者。只清「寫成功」的 queue 項，失敗者留待下次重試。
+# 把本 session 累積的 knowledge_queue（per_turn）＋ session_end 全文萃取寫成 [臨] 卡，全自動、不問使用者。
+# 每條都過自動寫卡同一道閘才落地：落點層要在（lib/auto_write_gate；沒記憶層的專案整批不寫、不退回根層）、
+# 觸發詞只留專名、跟活卡比相似（tools/memory-write-gate.py，MCP atom_write 同一支）、範疇分得出，最後走 write_atom。
+# 沒過的不寫，所以每場寫幾張不固定、沒東西就零張。只清「已判完」的 queue 項（寫了、重複、閘擋），寫入失敗者留待下次重試。
 
 _FLUSH_MIN_LEN = 12  # 過短碎句不值得建 atom（內聯常數，非旋鈕）
+_FLUSH_SOURCE = "hook:extract-worker"
+_FLUSH_TITLE_CHARS = 60
+_FLUSH_MAX_TRIGGERS = 6
+# 像專名的 ASCII 識別字：中間帶 . : - 的（qwen3:1.7b、min-score）、字母後接數字的（qwen3）、大小寫混排的（LanceDB）
+_FLUSH_IDENT_RE = re.compile(
+    r"(?<![\w.:-])([A-Za-z][A-Za-z0-9]*(?:[.:_-][A-Za-z0-9]+)+|[A-Za-z]+[0-9][A-Za-z0-9]*|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*)")
 
 
-def _flush_route(cwd, _find_root=None):
-    """決定自動萃取 atom 草稿的落點。
+def _flush_route(cwd):
+    """收尾萃取的落點：根層 → ("global", cwd, 去重比對層)；有記憶層的專案 → ("shared", cwd, 去重比對層)；
+    沒有記憶層（含空 cwd）→ None：整批不寫、不退回根層。去重比對層同 MCP atom_write（realm.js dedupLayersFor）。"""
+    kind, root = auto_write_layer(cwd)
+    if kind == LAYER_NONE:
+        return None
+    layers = ["global", "extra:local-atoms"]
+    if kind == LAYER_ROOT:
+        return "global", cwd, layers
+    return "shared", cwd, layers + [f"shared:{cwd_to_project_slug(str(root))}"]
 
-    專案 session（cwd 有 project root 且非 ~/.claude）→ scope=shared（只在該專案
-    注入），~/.claude / 無 root / 空 cwd → scope=global。避免專案專屬知識污染 global core。
-    auto-capture [臨] 草稿一律隔離到 `_drafts/auto-capture/` 子層（dedup_dir）——
-    `sync-atom-index` EXCLUDED_DIR_PARTS 排除 `_drafts` → 不入索引、不注入、不計數，根治
-    content-as-filename 碎片污染 memory/ 根。scope 仍決定 _drafts 掛在
-    global（memory/）或專案 shared 樹下。_find_root 供測試注入。
-    回 (scope, project_cwd, draft_dir)。"""
-    finder = _find_root or find_project_root
-    root = finder(cwd) if cwd else None
-    rootp = Path(root) if root else None
+
+def _flush_triggers(content: str, tags: list) -> list:
+    """候選觸發詞：萃取帶的 domain_tags＋內容裡的高特異 token（路徑、code span、常數、識別字）；之後還要過 auto_write_check。"""
+    out: List[str] = [str(t).strip() for t in (tags or []) if t and str(t).strip()]
     try:
-        is_project = bool(rootp) and rootp.resolve() != CLAUDE_DIR.resolve()
-    except OSError:
-        is_project = False
-    draft = Path("_drafts") / "auto-capture"
-    if is_project:
-        return "shared", cwd, rootp / ".claude" / "memory" / "shared" / draft
-    return "global", None, MEMORY_DIR / draft
+        from wg_rescue import extract_specific_tokens
+        out += extract_specific_tokens(content)
+    except Exception as e:  # noqa: BLE001 — 抽不到只少一路候選
+        _atom_debug_error("session_end_writeback:tokens", e)
+    out += [m.group(1) for m in _FLUSH_IDENT_RE.finditer(content)]
+    seen, picked = set(), []
+    for t in out:
+        if 0 < len(t) <= 30 and t.casefold() not in seen:   # 30＝索引觸發詞長度上限（lib/atom_index_json.TRIGGER_MAX_LEN）
+            seen.add(t.casefold())
+            picked.append(t)
+    return picked[:_FLUSH_MAX_TRIGGERS]
 
 
-def _flush_item_to_atom(content: str, triggers: list, *,
-                        scope: str = "global", project_cwd=None,
-                        dedup_dir=MEMORY_DIR) -> str:
-    """把一條萃取知識寫成 [臨] auto-capture 草稿，隔離落 dedup_dir（`_drafts/auto-capture/`，
-    見 _flush_route）。
+_LOADED: Dict[str, Any] = {}
 
-    auto-capture 草稿**不再走 write_atom 入索引/注入**（避免大量
-    content-as-filename 碎片污染 memory/ 根層）。改 build_atom_content + write_raw 直寫
-    dedup_dir（`_drafts/` 被 sync-atom-index 排除 → 不入索引、不注入、不計數）。草稿待人工
-    檢視/手動晉升；真有值的知識在工作中已正規記錄（changelog / atom_write）。
-    content 推 slug、路徑去重 + -N 防撞。Returns 'wrote' | 'deduped' | 'pending'（隱私字眼擋下、已落根層待審）| 'failed'。
 
-    範疇寫入閘豁免：`_drafts/` 草稿牢籠不是 atom（不入索引、不注入），不經
-    memory/<範疇>/ 分類；晉升為 atom 時才走 atom_write（屆時必給 domain）。
-    """
+def _load_code(rel: str, name: str):
+    """載程式碼樹裡檔名帶連字號的模組（tools/memory-write-gate.py、hooks/user-extract-worker.py），一個行程載一次。"""
+    if name not in _LOADED:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, CODE_DIR / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _LOADED[name] = mod
+    return _LOADED[name]
+
+
+def _live_card_gate(content: str, title: str, layers: list, project_cwd) -> str:
+    """跟活卡比：MCP atom_write 同一支寫入閘（tools/memory-write-gate.py evaluate）。回 "" 表示可以寫，否則是不寫的原因。
+    背景沒人能宣告「同一條／取代」，相似度達門檻就不寫；向量服務沒回應時照閘的既有行為只看品質分（閘會 stderr 一行）。"""
+    gate = _load_code("tools/memory-write-gate.py", "memory_write_gate")
+    verdict = gate.evaluate(content=content, classification="[臨]", title=title, layers=layers,
+                            mode="create", project_cwd=project_cwd)
+    return "" if verdict.get("action") == "add" else str(verdict.get("reason") or verdict.get("action") or "?")
+
+
+def _flush_target(scope: str, title: str, triggers: list, content: str, config: dict) -> dict:
+    """範疇閘：決策萃取寫卡、記憶伺服器候選卡同一支（hooks/user-extract-worker.classify_write_target）。"""
+    uew = _load_code("hooks/user-extract-worker.py", "user_extract_worker")
+    return uew.classify_write_target(scope, slugify(title), triggers, content, config)
+
+
+def _flush_item_to_atom(content: str, triggers: list, *, scope: str = "global", project_cwd=None,
+                        layers=None, config=None) -> str:
+    """把一條萃取知識寫成 [臨] 卡（write_atom）。依序：隱私字眼（命中→落根層待審）→ 自動寫卡閘（落點層、觸發詞）→
+    跟活卡比相似 → 範疇閘（決策萃取寫卡同一支 classify_write_target）→ write_atom。
+    Returns 'wrote' | 'deduped'（同名卡已在）| 'skipped'（閘擋下：沒有乾淨觸發詞、跟活卡相似、品質不夠、分不出範疇）|
+    'pending'（隱私字眼，已落根層待審）| 'failed'。"""
+    config = config or {}
     content = content.strip()
-    triggers = [t.strip() for t in (triggers or []) if t and str(t).strip()] or ["auto-capture"]
-    slug = slugify(content[:60]) or "auto-capture"
-    # 草稿直寫不經 write_atom，背景萃取的隱私字眼閘要在這裡補：命中就不寫草稿，改落根層待審（不丟）
-    if sensitive_words(write_fields_text({"title": slug, "triggers": triggers, "knowledge": [content]})):
-        return "pending" if write_sensitive_pending(slug, [content]) else "failed"
-
+    title = content[:_FLUSH_TITLE_CHARS].strip()
+    knowledge = [f"- [臨] {content}"]
+    if sensitive_words(write_fields_text({"title": title, "triggers": triggers, "knowledge": [content]})):
+        return "pending" if write_sensitive_pending(slugify(title), [content]) else "failed"
+    gate = auto_write_check(_FLUSH_SOURCE, mode="create", title=title, triggers=triggers, project_cwd=project_cwd)
+    if not gate.ok:
+        _atom_debug_log("session_end_writeback", f"gate {gate.blocked}: {title}", config)
+        return "skipped"
     try:
-        dedup_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        _atom_debug_error("session_end_writeback:draft_mkdir", e)
+        why_not = _live_card_gate(content, title, layers or ["global"], project_cwd)
+    except Exception as e:  # noqa: BLE001 — 閘載不起來就不寫：背景路徑不繞過閘
+        _atom_debug_error("session_end_writeback:write_gate", e)
         return "failed"
-
-    if (dedup_dir / f"{slug}.md").exists():
-        try:
-            if content[:80] in (dedup_dir / f"{slug}.md").read_text(encoding="utf-8-sig"):
-                return "deduped"
-        except (OSError, UnicodeDecodeError):
-            pass
-        for i in range(2, 10):
-            if not (dedup_dir / f"{slug}-{i}.md").exists():
-                slug = f"{slug}-{i}"
-                break
-
+    if why_not:
+        _atom_debug_log("session_end_writeback", f"write gate: {why_not[:160]}", config)
+        return "skipped"
     try:
-        atom_text = build_atom_content(
-            title=slug,
-            scope=scope,
-            confidence="[臨]",
-            triggers=triggers,
-            knowledge=[f"- [臨] {content}"],
-            author="auto-captured",
+        target = _flush_target(scope, title, gate.triggers, content, config)
+    except Exception as e:  # noqa: BLE001
+        _atom_debug_error("session_end_writeback:classify", e)
+        return "failed"
+    if target.get("reject"):
+        _atom_debug_log("session_end_writeback", f"category {target['reject']}: {title}", config)
+        return "skipped"
+    write_scope = target["scope"]
+    try:
+        res = write_atom(
+            title=title, scope=write_scope, confidence="[臨]", triggers=gate.triggers, knowledge=knowledge,
+            user=current_user() if write_scope == "personal" else None, project_cwd=project_cwd,
+            mode="create", source=_FLUSH_SOURCE, author="auto-captured",
+            domain=target.get("domain"), realm=target.get("realm"),
         )
-        res = write_raw(dedup_dir / f"{slug}.md", atom_text,
-                        source="hook:extract-worker", op="auto_capture_draft")
-    except Exception as e:
-        _atom_debug_error("session_end_writeback:write_draft", e)
+    except Exception as e:  # noqa: BLE001
+        _atom_debug_error("session_end_writeback:write_atom", e)
         return "failed"
     if res.ok:
         return "wrote"
-    _atom_debug_error("session_end_writeback:write_draft", Exception(res.error or ""))
+    err = res.error or ""
+    if "already exists" in err:
+        return "deduped"
+    if (res.extra or {}).get("blocked") == "sensitive":
+        return "pending" if write_sensitive_pending(slugify(title), knowledge) else "failed"
+    if (res.extra or {}).get("blocked"):   # write_atom 端的自動寫卡閘（落點層、觸發詞）：判完了，不重試
+        return "skipped"
+    _atom_debug_error("session_end_writeback:write_atom", Exception(err))
     return "failed"
 
 
@@ -615,7 +654,8 @@ def _session_end_writeback(ctx: dict, result: dict) -> None:
     """Flush session_end 萃取 + 累積 knowledge_queue → [臨] atoms（全自動）。
 
     順序：先 fresh（session_end 全文萃取的精選 top-N，品質較高）再 queue（per_turn
-    累積）。達 max_atoms 上限即停，未處理的 queue 項留在 queue 下次再 flush（不丟）。
+    累積）。達 max_atoms 上限即停（上限，不是配額），未處理的 queue 項留在 queue 下次再 flush（不丟）。
+    cwd 的專案沒有記憶層 → 整批不寫、不退回根層，stderr 一行。
     """
     config = ctx.get("config", {})
     sef = config.get("response_capture", {}).get("session_end_flush", {})
@@ -625,9 +665,15 @@ def _session_end_writeback(ctx: dict, result: dict) -> None:
     session_id = ctx.get("session_id", "")
     queue = ctx.get("knowledge_queue", []) or []
     fresh = result.get("extracted_items", []) or []
+    if not queue and not fresh:
+        return
     max_atoms = sef.get("max_atoms", 8)
-    # 依 session cwd 決定落點——專案 session → 專案層 shared、不污染 global core。
-    flush_scope, flush_pcwd, dedup_dir = _flush_route(ctx.get("cwd", ""))
+    cwd = ctx.get("cwd", "")
+    route = _flush_route(cwd)
+    if route is None:
+        _no_layer_signal(cwd, config, "session_end_writeback")
+        return
+    flush_scope, flush_pcwd, layers = route
 
     # fresh 先（origin='fresh'，不在 queue 不需清）；queue 後（記原 index 供 ack-clear）
     tagged = [("fresh", -1, it) for it in fresh] + \
@@ -647,9 +693,9 @@ def _session_end_writeback(ctx: dict, result: dict) -> None:
                 written_q_indices.append(qidx)  # 已被本批其他項涵蓋 → 視為已捕捉、可清
             continue
         status = _flush_item_to_atom(
-            content, it.get("domain_tags", []),
-            scope=flush_scope, project_cwd=flush_pcwd, dedup_dir=dedup_dir)
-        if status in ("wrote", "deduped", "pending"):   # pending：隱私字眼擋下、已落待審，不再重試
+            content, _flush_triggers(content, it.get("domain_tags", [])),
+            scope=flush_scope, project_cwd=flush_pcwd, layers=layers, config=config)
+        if status in ("wrote", "deduped", "pending", "skipped"):   # 判完了（寫了、重複、閘擋、隱私待審），不再重試
             seen.append(content)
             if status == "wrote":
                 n_written += 1
@@ -849,6 +895,22 @@ def _failure_index_upsert(target: Path, ftype: str, config: dict, topic: str = "
         _atom_debug_log("failure_writeback", f"index upsert error: {e!r}", config)
 
 
+def _no_layer_signal(cwd: str, config: dict, tag: str) -> None:
+    """cwd 的專案沒有記憶層：stderr 一行（怎麼初始化）＋ atom-debug 一筆，這次的自動產物不寫、不退回根層。"""
+    line = no_layer_line(_FLUSH_SOURCE, auto_write_layer(cwd)[1] or cwd)
+    print(line, file=sys.stderr)
+    _atom_debug_log(tag, line, config)
+
+
+def _failure_dir_for(cwd: str, config: dict):
+    """失敗紀錄的家：先問 lib/auto_write_gate.auto_write_layer 這個 cwd 有沒有能寫的層——沒有 → None（stderr 一行，
+    不退回根層）；有 → wg_core.resolve_failures_dir（根層 → 全域失敗家族，有記憶層的專案 → 專案層 failures/）。"""
+    if auto_write_layer(cwd)[0] == LAYER_NONE:
+        _no_layer_signal(cwd, config, "failure_writeback")
+        return None
+    return resolve_failures_dir(cwd)
+
+
 def _failure_writeback(ctx: dict, items: list) -> None:
     """將萃取的失敗記錄寫入對應 failure atom 檔（檔名規則見 _failure_target；全域家族多 -global 後綴）。
 
@@ -857,8 +919,9 @@ def _failure_writeback(ctx: dict, items: list) -> None:
     cwd = ctx.get("cwd", "")
     config = ctx.get("config", {})
 
-    # 路由：有專案 memory dir → 專案層；否則 → 全域層
-    failures_dir = resolve_failures_dir(cwd)
+    failures_dir = _failure_dir_for(cwd, config)
+    if failures_dir is None:
+        return
 
     written = 0
     for item in items:
@@ -1016,6 +1079,14 @@ def main():
         if ctx.get("session_id"):   # 這支 worker 寫的卡算這場的（lib/atom_io 插件點 AtomIo.written 取這個環境變數）
             os.environ["CLAUDE_CODE_SESSION_ID"] = str(ctx["session_id"])
         _log_worker_run("start", ctx)
+        if (ctx.get("mode", "session_end") in ("failure", "session_end")
+                and auto_write_layer(ctx.get("cwd", ""))[0] == LAYER_NONE):
+            # 這兩種模式的產物都是卡；專案沒有記憶層就不寫，連本機模型都不叫
+            _no_layer_signal(ctx.get("cwd", ""), ctx.get("config", {}), "extract_worker")
+            _log_worker_run("finish", ctx, items=0, skipped="no_project_memory",
+                            elapsed_s=round(time.monotonic() - t_start, 1))
+            sys.stdout.write(json.dumps(_empty_result()))
+            return
         result = run_extraction(ctx)
 
         # atom-debug: log extraction results (human-readable)

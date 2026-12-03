@@ -46,8 +46,9 @@
       level_change   [觀] 同 SessionEnd 本機晉升的寫回（hooks/wg_atoms_iterate）、[固] 同手動晉升的寫回（atom_promote：write_raw）
       index_fix      在這台那一層跑 tools/sync-atom-index.py <args>
       heal_l1        op=link 同上跑 --add-from-frontmatter；op=provenance → lib.atom_io.edit_metadata（同 atom-provenance-backfill --apply）
-      realm_move     tools/atom-set-realm.py 的 set_realm，再重產目錄檔（同 SessionEnd 歸類掃描）
-      candidate_atom lib.atom_io.write_atom（全域、shared 卡沒帶 domain 走決策萃取寫卡同一個範疇閘）
+      realm_move     tools/atom-set-realm.py 的 set_realm，再重產目錄檔；搬進本地區（已退場）的這筆收掉不重試
+      candidate_atom 先過自動寫卡閘（lib/auto_write_gate：專案沒記憶層不寫、觸發詞去日常字與別張卡名）再 lib.atom_io.write_atom
+                     （全域、shared 卡沒帶 domain 走決策萃取寫卡同一個範疇閘）
       candidate_review 本機萃取寫中等把握候選的同一支（hooks/user-extract-worker._write_pending_candidate）→ 同一個待審檔
       heal_proposal  tools/atom-heal.py 的 heal_L2 套用段（模型那一步換成照念伺服器的提案）
       merge_proposal 不改卡：兩張卡都在這台、層對，就加一行進那一層的人工待審檔
@@ -1672,7 +1673,8 @@ class RemoteServer(ServerProxy):
         return bool(res.ok)
 
     def _apply_job_realm_move(self, item: Dict[str, Any]) -> bool:
-        """規則歸類搬移：atom-set-realm 的 set_realm(slug, domain=)，搬了就重產目錄檔（同 SessionEnd 歸類掃描）。已在目標＝套過。"""
+        """規則歸類搬移：atom-set-realm 的 set_realm(slug, domain=)，搬了就重產目錄檔。已在目標＝套過。
+        搬進本地區（core→local）已退場：set_realm 回 retired → 這筆收掉不重試（stderr 一行），卡留在核心範疇。"""
         msg = item["msg"]
         key = msg.get("atom_key")
         if not key or self._card_path(key) is None:
@@ -1683,6 +1685,9 @@ class RemoteServer(ServerProxy):
         except Exception as e:   # 工具載不起來或搬檔丟例外：這筆不算套過，下一批回信再來
             _warn(f"realm move {msg.get('slug')} failed: {type(e).__name__}: {e}")
             return False
+        if res.get("retired"):
+            _warn(f"realm move {msg.get('slug')} dropped: {res.get('error')}")
+            return True
         if not res.get("ok"):
             _warn(f"realm move {msg.get('slug')} not applied: {res.get('error')}")
             return False
@@ -1691,7 +1696,7 @@ class RemoteServer(ServerProxy):
         return True
 
     def _apply_job_candidate_atom(self, item: Dict[str, Any]) -> bool:
-        """候選卡：msg 是 atom_write 參數；補 project_cwd（收件條件那一層在這台的根）後走 write_atom。
+        """候選卡：msg 是 atom_write 參數；補 project_cwd（收件條件那一層在這台的根）、過自動寫卡閘後走 write_atom。
         全域、shared 卡沒帶 domain → 走決策萃取寫卡同一個範疇閘（user-extract-worker.classify_write_target），
         分不出就不寫、回 False。同名卡已在＝套過。"""
         params = dict(item["msg"])
@@ -1699,6 +1704,22 @@ class RemoteServer(ServerProxy):
         if project_cwd is None:
             return False
         params["project_cwd"] = str(project_cwd)
+        if params.pop("realm", None) == "local":   # 本地區已退場：舊伺服器送來的本地候選改照核心範疇重判（domain 是本地分類，不沿用）
+            params.pop("domain", None)
+        # 自動寫卡閘（lib/auto_write_gate，本機萃取寫卡同一道）：那個專案沒有記憶層就不寫、不退回根層；
+        # 觸發詞拿掉日常字與別張卡名，全被拿掉就不寫。擋下回 False（stderr 已印一行），專案初始化記憶後伺服器重送就套得上。
+        try:
+            from .auto_write_gate import BLOCKED_NO_LAYER, check as auto_write_check
+        except ImportError:
+            from auto_write_gate import BLOCKED_NO_LAYER, check as auto_write_check
+        gate = auto_write_check(str(params.get("source") or ""), mode=str(params.get("mode", "create")),
+                                title=str(params.get("title") or ""), triggers=params.get("triggers") or [],
+                                project_cwd=str(project_cwd))
+        if not gate.ok:
+            if gate.blocked != BLOCKED_NO_LAYER:   # 沒記憶層那一行 check 已印
+                _warn(f"candidate {params.get('title')!r} not written: {gate.error}")
+            return False
+        params["triggers"] = gate.triggers
         if params.get("mode", "create") == "create" and params.get("scope") in ("global", "shared") \
                 and not params.get("domain"):
             target = _classify_candidate(params, self.data_root)
@@ -1706,8 +1727,6 @@ class RemoteServer(ServerProxy):
                 _warn(f"candidate {params.get('title')!r} not written: {target['reject']} {target['reason']}".rstrip())
                 return False
             params.update(scope=target["scope"], domain=target["domain"])
-            if target["realm"]:
-                params["realm"] = target["realm"]
         try:
             from .atom_io import write_atom
         except ImportError:

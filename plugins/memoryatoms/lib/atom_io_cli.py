@@ -34,10 +34,10 @@ locate：{title, scope, project_cwd, role, user, audience, realm, domain}
 → {ok, path, extra:{found, rel_path}}。append/replace 找不到扁平落點時，js 端
 以此定位子夾內的實體檔（定位規則 py 單一來源，見 atom_io.locate_atom）。
 
-check_supersedes：{targets, self_slug, index_dir} → {ok, error}。js 端 replace 走 build
-前先問這裡（create_atom 內建呼叫）；可解析／非自指／無循環／非核心保護名四檢（py 單源）。
+check_supersedes：{targets, self_slug, index_dir, index_root?, self_path?} → {ok, error}。js 端 replace 走 build
+前先問這裡（create_atom 內建呼叫）；可解析／非自指／無循環／根層核心卡只准根層全域層新卡（self_path）取代，四檢 py 單源。
 
-retire：{atom_name, scope, project_cwd, role, user, reason, dry_run}
+retire：{atom_name, scope, project_cwd, role, user, reason, dry_run, confirm_core?}
 → {ok, error, path, extra:{op:"retire", atom, old_path, new_path, index_ok,
    steps_done, steps_failed, index_root, base_dir}}。先 locate_atom（與 atom_write 同契約）
 取實體檔與 memory root，再呼叫 tools/memory-audit.py delete_atom(project_dir=…)。
@@ -56,14 +56,13 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 from .atom_io import (
     write_atom, write_index, write_index_full, write_raw,
     append_atom_file, locate_atom, check_supersedes, WriteResult,
     _canonical_supersedes, card_body_lines, narrative_date_error, failures_ban_context_error,
-    _audit_log, _gen_audit_id, header_depends, emit_written,
+    _gen_audit_id, header_depends, emit_written,
 )
 try:
     from . import i18n
@@ -199,12 +198,13 @@ def _shape_check(content: str):
 
 def _core_layout_gate_error(base_dir: Path, rel_path: str):
     """核心層 create 落點後盾：index 在全域 memory/ 時檢查 rel_path。回錯誤字串或 None。專案層 index（非全域）不在此檢。
-    - 本地卡舊址 _AIDocs/_atoms/ 一律拒（不看範疇閘開關）：新卡只落 memory/_local/，舊址只留給還沒搬的卡讀取；
+    - 本地區（memory/_local/，更早的舊址 _AIDocs/_atoms/）一律拒（不看範疇閘開關）：本地區已退場，不收新卡；
+      還沒搬走的舊卡照樣讀、照樣 append，新卡的家只有 memory/<範疇>/ 與 personal；
     - 範疇閘開時，核心卡必須帶範疇段（不收 memory/ 根下散檔、Failures 根散檔、失敗家族舊址）。"""
     from . import atom_io as _aio
     from .atom_locations import (
-        FAILURES_ROOT_NAME, LEGACY_LOCAL_ATOMS_REL, LOCAL_ATOMS_REL, core_category_segments,
-        is_flat_core_path, is_legacy_failures_path, is_legacy_local_realm_path, unclassified_error,
+        FAILURES_ROOT_NAME, core_category_segments,
+        is_flat_core_path, is_legacy_failures_path, is_local_realm_path, unclassified_error,
     )
     try:
         if base_dir.resolve() != _aio.GLOBAL_MEMORY_DIR.resolve():
@@ -212,8 +212,8 @@ def _core_layout_gate_error(base_dir: Path, rel_path: str):
     except OSError:
         return None
     rel = rel_path.replace("\\", "/")
-    if is_legacy_local_realm_path(rel):
-        return i18n.t("hook.atom_io_cli.legacy_local_landing", rel=rel, new=LOCAL_ATOMS_REL, old=LEGACY_LOCAL_ATOMS_REL)
+    if is_local_realm_path(rel):
+        return i18n.t("hook.atom_io_cli.local_landing_retired", rel=rel)
     if not _aio._category_gate_enabled():
         return None
     segs = core_category_segments(rel)
@@ -255,7 +255,7 @@ def create_atom(payload: dict) -> WriteResult:
 
     # 0. 範疇寫入閘後盾（py 單源）：js 端算好 file_path 才 spawn 本 action，不經 write_atom；
     #    若 rel_path 仍是核心層平鋪（memory/<slug>.md）、Failures 根平鋪、失敗家族舊址 _AIDocs/Failures/、
-    #    或本地卡舊址 _AIDocs/_atoms/ → 拒（舊碼 MCP 實例／繞路呼叫都攔得住）。專案層由 locate(mode=create) 閘 + js 預檢負責。
+    #    或已退場的本地區（memory/_local/、_AIDocs/_atoms/）→ 拒（舊碼 MCP 實例／繞路呼叫都攔得住）。專案層由 locate(mode=create) 閘 + js 預檢負責。
     gate_err = _core_layout_gate_error(Path(index["base_dir"]), str(index.get("rel_path") or ""))
     if gate_err:
         return WriteResult(ok=False, error=gate_err)
@@ -272,7 +272,8 @@ def create_atom(payload: dict) -> WriteResult:
         build_params = {**build_params, "depends": auto_dep}
         index = {**index, "depends": auto_dep}
     if sup:
-        sup_err = check_supersedes(sup, self_slug=index["slug"], index_dir=Path(index["base_dir"]))
+        sup_err = check_supersedes(sup, self_slug=index["slug"], index_dir=Path(index["base_dir"]),
+                                   self_path=file_path)
         if sup_err:
             return WriteResult(ok=False, error=sup_err)
 
@@ -308,17 +309,6 @@ def create_atom(payload: dict) -> WriteResult:
     # 3. access.json：init 一次帶齊 first_seen + last_used（單寫，去冗餘雙寫）
     init_access(file_path, first_seen=today, last_used=today, source="mcp")
 
-    # 3b. locate 把綁 Entry 的卡留在 core（ENTRY_BOUND_STAYS_CORE）→ 卡真的建成才留帳，帳形同 SessionEnd sweep
-    hold = payload.get("realm_hold")
-    if hold:
-        _audit_log({
-            "audit_id": _gen_audit_id(),
-            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "op": "realm_hold", "source": "atom_io:create", "rule": hold.get("rule"),
-            "slug": index["slug"], "entry": hold.get("entry"),
-            "path": str(index.get("rel_path") or ""), "would": hold.get("would"),
-        })
-
     # 4. index upsert（非致命，對拍 appendToIndex 的 crashLog-only）
     # scope：js 端 create 傳 scopeLabel（與 frontmatter 一致）；缺省 None → 沿用既有/global
     ir = write_index(
@@ -352,7 +342,7 @@ def retire_atom(payload: dict) -> WriteResult:
     memory-audit.delete_atom(layer, project_dir, reason, atom_path=loc.path)。定位路徑直接
     傳入，delete_atom 不再遍歷整層找同名檔（shared 與 personal/<u> 同名時會退役錯顆）。
     護欄／冪等順序／結構化失敗全在 delete_atom；本函式只負責定位與契約轉換。
-    scope=local ⇒ scope=global + realm=local。"""
+    scope=local（還沒搬走的舊本地卡）⇒ scope=global：全域定位範圍本來就含舊本地樹。confirm_core 只認布林 true（退役根層核心卡要呼叫端明說）。"""
     atom_name = str(payload.get("atom_name") or "").strip()
     scope = str(payload.get("scope") or "").strip()
     reason = str(payload.get("reason") or "").strip()
@@ -361,12 +351,11 @@ def retire_atom(payload: dict) -> WriteResult:
         return WriteResult(ok=False, error="retire: atom_name and scope are required")
     if not reason:
         return WriteResult(ok=False, error="retire: reason is required")
-    realm = None
     if scope == "local":
-        scope, realm = "global", "local"
+        scope = "global"
     loc = locate_atom(
         atom_name, scope, project_cwd=payload.get("project_cwd"), role=payload.get("role"),
-        user=payload.get("user"), realm=realm, mode="append",
+        user=payload.get("user"), mode="append",
     )
     base_extra = {"op": "retire", "atom": atom_name, "old_path": None, "new_path": None,
                   "index_ok": None, "steps_done": [], "steps_failed": []}
@@ -392,7 +381,7 @@ def retire_atom(payload: dict) -> WriteResult:
     slug = ex.get("slug") or Path(loc.path).stem
     ok, msg, info = ma.delete_atom(slug, layer, purge=False, dry_run=dry_run,
                                    project_dir=project_dir, reason=reason,
-                                   atom_path=Path(loc.path))
+                                   atom_path=Path(loc.path), confirm_core=payload.get("confirm_core") is True)
     base_extra.update({
         "atom": slug, "old_path": info.get("old_path") or str(loc.path),
         "new_path": info.get("new_path"), "index_ok": info.get("index_ok"),
@@ -514,6 +503,7 @@ def main() -> int:
                 payload.get("targets") or [], self_slug=payload["self_slug"],
                 index_dir=Path(payload["index_dir"]),
                 index_root=Path(payload["index_root"]) if payload.get("index_root") else None,
+                self_path=Path(payload["self_path"]) if payload.get("self_path") else None,
             )
             result = WriteResult(ok=sup_err is None, error=sup_err)
         elif action == "retire":
