@@ -237,6 +237,13 @@ def is_auto_write_source(source: Optional[str]) -> bool:
     return str(source or "").startswith(AUTO_WRITE_SOURCE_PREFIXES)
 
 
+def is_named_auto_source(source: Optional[str]) -> bool:
+    """來源是「自動寫入前綴＋非空名字」（hook:x／tool:x／server:x）。atom_io 與 atom_access 的來源檢查用它：
+    新工具、新 hook 不必逐個登記進清單；光一個前綴（"tool:"）不算。"""
+    s = str(source or "")
+    return any(s.startswith(p) and s[len(p):].strip() for p in AUTO_WRITE_SOURCE_PREFIXES)
+
+
 def _is_common_trigger(term: str) -> bool:
     """整個觸發詞是日常字或種類單字、ASCII 兩字以下、單一非 ASCII 字，或沒有任何字母數字中文。"""
     if not _HAS_WORD_CHAR_RE.search(term):

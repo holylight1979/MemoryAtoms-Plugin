@@ -64,14 +64,6 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None → 導到 devnull。
-for _name in ("stdout", "stderr"):
-    _s = getattr(sys, _name)
-    if _s is None:
-        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
-    else:
-        _s.reconfigure(encoding="utf-8", errors="replace")
-
 TOOL_DIR = Path(__file__).resolve().parent
 _CORE_DIR = Path(os.environ.get("WG_CORE_ROOT") or TOOL_DIR.parents[3])   # 核心程式碼根：插件版由啟動器給 WG_CORE_ROOT，安裝版是本檔往上
 sys.path.insert(0, str(_CORE_DIR / "hooks"))
@@ -716,6 +708,13 @@ Register-ScheduledTask -TaskName '{LOGIN_TASK_NAME}' -Action $la -Trigger $lt -S
 
 
 def main() -> int:
+    # pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None → 導到 devnull。
+    for _name in ("stdout", "stderr"):
+        _s = getattr(sys, _name)
+        if _s is None:
+            setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
+        else:
+            _s.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=t("ext.usage-watch.snapshot.description"), formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--login", action="store_true", help=t("ext.usage-watch.snapshot.login_help"))
     ap.add_argument("--login-timeout", type=int, default=60, metavar="MIN", help=t("ext.usage-watch.snapshot.login_timeout_help"))

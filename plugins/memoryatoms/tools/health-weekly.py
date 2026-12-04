@@ -38,15 +38,6 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None——直接
-# reconfigure 會 AttributeError 秒死。None → devnull，有的才轉 UTF-8。
-for _name in ("stdout", "stderr"):
-    _s = getattr(sys, _name)
-    if _s is None:
-        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
-    else:
-        _s.reconfigure(encoding="utf-8")
-
 CODE_DIR = Path(__file__).resolve().parent.parent   # 程式碼根（本檔所在的樹）：tools、hooks、子行程 cwd
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
@@ -842,6 +833,14 @@ def write_report(result: dict) -> Path:
 
 
 def main() -> int:
+    # pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None——直接
+    # reconfigure 會 AttributeError 秒死。None → devnull，有的才轉 UTF-8。
+    for _name in ("stdout", "stderr"):
+        _s = getattr(sys, _name)
+        if _s is None:
+            setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
+        else:
+            _s.reconfigure(encoding="utf-8")
     import argparse
     ap = argparse.ArgumentParser(description="Weekly memory health check: writes the report and workflow/health-last-run.json.")
     ap.add_argument("--json", action="store_true", help="print the full result as JSON instead of one summary line")

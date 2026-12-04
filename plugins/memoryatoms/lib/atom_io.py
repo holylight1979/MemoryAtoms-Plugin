@@ -29,7 +29,7 @@ from .atom_spec import (
     SKIP_DIRS, MEMORY_INDEX, VALID_CONFIDENCE, VALID_SCOPES,
     build_atom_content, slugify, validate_atom_content, render_knowledge_lines,
     knowledge_sections_bytes, knowledge_budget_error, knowledge_budget_warning,
-    knowledge_task_list_error, has_conflict_markers,
+    knowledge_task_list_error, has_conflict_markers, is_named_auto_source,
 )
 from .atom_locations import (
     CLAUDE_DIR, GLOBAL_MEMORY_DIR, FAILURES_DIR,
@@ -55,7 +55,9 @@ except ImportError:  # 頂層模組載入（hooks／CLI 把 lib 加進 sys.path�
 AUDIT_LOG = GLOBAL_MEMORY_DIR / "_meta" / "atom_io_audit.jsonl"
 AUDIT_LOCK_WAIT_S = 5   # 稽核帳鎖最多等幾秒，拿不到就告警照寫（_audit_lock）
 
-# 接受的 source（供 audit 反查；未列舉值 → write_raw 回 WriteResult(ok=False, error="invalid source")、不 raise，呼叫端必檢查 .ok）
+# 接受的 source（供 audit 反查）＝下面清單內的名字，或任何 hook:／tool:／server: 加非空名字（is_valid_source，
+# 前綴同 atom_spec.is_auto_write_source，新工具不必先登記）；其餘（含沒有名字的 "tool:"）→ write_raw 回
+# WriteResult(ok=False, error="invalid source")、不 raise，呼叫端必檢查 .ok
 VALID_SOURCES = frozenset({
     "mcp",
     "hook:atom-inject",  # workflow-guardian.py 注入 atom 時走 atom_access
@@ -85,8 +87,8 @@ VALID_SOURCES = frozenset({
     "test",  # 測試用，等價測試 fixture 使用
 })
 def is_valid_source(source: str) -> bool:
-    """列舉過的來源才收。"""
-    return source in VALID_SOURCES
+    """清單內的來源，或 hook:／tool:／server: 加非空名字。"""
+    return source in VALID_SOURCES or is_named_auto_source(source)
 
 # 背景萃取寫卡的來源：沒人在場判斷，命中隱私字眼就不寫（對話裡的 atom_write 才能宣告 secret／not_sensitive）
 BACKGROUND_EXTRACT_SOURCES = frozenset({"hook:user-extract", "hook:extract-worker", "server:extract"})

@@ -17,13 +17,7 @@ Usage:
 Requirements: Python 3.8+, no external dependencies.
 """
 
-import sys, io
-# Force UTF-8 stdout on Windows (cp950 codepage causes mojibake in JSON output)
-if sys.stdout.encoding != 'utf-8':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-if sys.stderr.encoding != 'utf-8':
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
+import sys
 import argparse
 import errno
 import json
@@ -42,7 +36,7 @@ if str(_CODE_ROOT) not in sys.path:
 from lib.atom_io import narrative_date_error, write_index, write_raw, write_index_full  # noqa: E402
 from lib.edition import layered_config  # noqa: E402  插件版出廠設定墊底
 from lib.project_root import vector_service_port  # noqa: E402
-from lib.wg_platform import no_window_flags  # noqa: E402
+from lib.wg_platform import force_utf8_stdio, no_window_flags  # noqa: E402
 from lib.i18n import t  # noqa: E402
 
 _AUDIT_SOURCE = "tool:memory-audit"
@@ -2035,6 +2029,8 @@ def run_audit(args: argparse.Namespace) -> HealthReport:
 
 
 def main():
+    # 主控台預設 cp950 會讓 JSON 輸出亂碼；只在當指令跑時改，被 import 時不動行程的 stdout／stderr
+    force_utf8_stdio(errors="replace")
     parser = argparse.ArgumentParser(
         description="Atomic Memory System Health Checker",
         formatter_class=argparse.RawDescriptionHelpFormatter,

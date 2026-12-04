@@ -1054,6 +1054,147 @@ def green_clears_red(red_cmd: str, green_cmd: str, red_cwd: Optional[str] = None
     return bool(a and b and (a & b))
 
 
+# ─── 紅測的鑰匙是案例 id：哪一次綠跑涵蓋了哪一支 ─────────────────────────────────────────
+RULES["GREEN_COVERS_CASE_ID"] = ("紅測的鑰匙是案例 id（`檔::案名`，從 FAILED／ERROR 行解析）：任何一次 pytest 綠跑（結算行沒有 failed／error、"
+                                 "至少一支 passed）涵蓋它就清。涵蓋＝(a) -v 輸出裡那個 id 顯示 PASSED；或 (b) 綠跑點名的範圍含它（沒點名＝整套；"
+                                 "點名它的檔、所在目錄、它的節點或上層節點），而且沒有 -k，或 -k 用 or 分開的每一段有一段是案名的子字串（不分大小寫）；"
+                                 "-m、--deselect、--lf、--sw、--ignore、Jest -t、PYTEST_ADDOPTS 這類看不出選了哪幾支的篩選只認 (a)；"
+                                 "結算行有 skipped（紅案可能是被改成 skip 躲掉的）也只認 (a)，靠範圍推的不清。整支檔跑綠（沒有 skipped）＝那支檔的紅案全清。"
+                                 "本 session 的綠由 PostToolUse 當場清（handlers/post_tool_use_verify._green_clears）；每次 pytest 綠跑另記進樹級綠跑帳"
+                                 "（wg_verify_ledger.record_green_run，<資料根>/workflow/verify-ledger/green-runs.jsonl，留最新 GREEN_RUNS_CAP 筆），"
+                                 "紅測閘判之前用紅記下之後、同一棵樹（同一個版控根，不在版控就同 cwd）的綠收據對一遍（handlers/stop_testfail.reconcile_green_runs）："
+                                 "子代理與別的 session 跑的綠也算。解析不出 id 的紅退回指令鍵：本 session 照舊規則清，跨行程只認解析後範圍（test_scope）一樣的綠。")
+_K_EXPR_RE = lazy_re(r"""(?:^|\s)-k(?:\s+|=)?(?:"([^"]*)"|'([^']*)'|([^\s"']+))""")
+# 除了 _VALUE_OPTS，外掛常見、會吃下一個字當值的選項（值不是要跑的路徑）
+_PLUGIN_VALUE_OPTS = frozenset({"--timeout", "--dist", "--reruns", "--count", "--log-file", "--log-cli-level", "--cov-config", "--html"})
+# 看不出選了哪幾支的篩選（標記、取消選取、只跑上次紅的、接著上次跑、排除路徑、Jest 名稱樣式）：有它們只認 -v 的 PASSED 行
+_CASE_BLIND_FILTER_RE = lazy_re(r"(?:^|\s)(?:-m|-t|--testNamePattern|--deselect|--lf|--last-failed|--sw|--stepwise|--sw-skip"
+                                r"|--ignore|--ignore-glob)(?=\s|=|$)")
+_PASSED_ID_RE = lazy_re(r"(\S+::\S+)\s+PASSED\b|\bPASSED\s+(\S+::\S+)")
+_REDIRECT_TOKEN_RE = lazy_re(r"^\d?[<>]|^&>")
+PASSED_IDS_CAP = 100      # 一次綠跑最多記這麼多支 PASSED（收據大小的上限；超過的那幾支只能靠點名範圍判）
+
+
+def passed_case_ids(output: str) -> List[str]:
+    """pytest -v（或 -rA）輸出裡顯示 PASSED 的案例 id，照 _norm_node 正規化、去重、最多 PASSED_IDS_CAP 支。"""
+    out: List[str] = []
+    for m in _PASSED_ID_RE.finditer(str(output or "")):
+        nid = _norm_node(m.group(1) or m.group(2))
+        if nid not in out:
+            out.append(nid)
+            if len(out) >= PASSED_IDS_CAP:
+                break
+    return out
+
+
+def pytest_skipped(output: str) -> bool:
+    """pytest 結算行有沒有 skipped（任一次結算有非零的 skipped）：紅案改成 skip 也會整支跑綠，這種綠只認 -v 明確 PASSED 的 id。"""
+    return any(re.search(r"\b[1-9]\d* skipped\b", t) for t in _PYTEST_TALLY_RE.findall(str(output or "")))
+
+
+def runs_pytest(command: str) -> bool:
+    """指令裡有看得出範圍的 pytest 子命令（pytest、py.test、python -m pytest）。"""
+    return any(re.search(r"py\.?test", seg, re.IGNORECASE) for seg, visible in test_segments(command) if visible)
+
+
+def pytest_green(command: str, output: str) -> bool:
+    """這次是不是一次 pytest 綠跑：指令有 pytest 子命令、輸出有結算行、每一次結算都沒有 failed／error、至少一次有 passed。"""
+    if not runs_pytest(command):
+        return False
+    runs = command_test_runs(output)
+    tallies = _PYTEST_TALLY_RE.findall(str(output or ""))
+    return bool(runs) and all(green for _, green in runs) and any(re.search(r"\b[1-9]\d* passed\b", t) for t in tallies)
+
+
+def _k_segments(args: str) -> Optional[List[str]]:
+    """-k 的運算式用 or 分開的每一段（小寫、去頭尾空白）；沒有 -k 回 None。給了好幾次照 pytest 取最後一個。"""
+    found = list(_K_EXPR_RE.finditer(str(args or "")))
+    if not found:
+        return None
+    m = found[-1]
+    expr = next(g for g in m.groups() if g is not None)
+    return [s.strip().lower() for s in re.split(r"\s+or\s+", expr, flags=re.IGNORECASE)]
+
+
+def _named_targets(args: str) -> List[str]:
+    """測試子命令之後點名的目標（檔、目錄、節點；選項、選項的值、-k 的運算式、重導向、純數字都不算），小寫正斜線、去 ./。"""
+    out: List[str] = []
+    skip = False
+    for t in _K_EXPR_RE.sub(" ", str(args or "")).split():
+        if skip:
+            skip = False
+            continue
+        if t == ";" or t.isdigit():
+            continue
+        if _REDIRECT_TOKEN_RE.match(t):
+            skip = t in (">", ">>", "<", "1>", "2>", "&>")      # 重導向符號單獨一個字：下一個字是目標檔
+            continue
+        if t.startswith("-"):
+            skip = t in _VALUE_OPTS or t in _PLUGIN_VALUE_OPTS
+            continue
+        out.append(_norm_node(t))
+    return [t for t in dict.fromkeys(out) if t]
+
+
+def _target_covers(case: str, target: str) -> bool:
+    """點名的一個目標有沒有選到這支案例：同一個節點或它的上層節點（`檔::類別`）、同一支檔、它所在的目錄（相對寫法照尾段接，同 _file_covered）、「.」。"""
+    case_file = case.split("::", 1)[0]
+    if target == ".":
+        return True
+    if "::" in target:
+        return _node_covered(case, [target]) or _node_prefix(case, target)
+    if _file_covered(case_file, [target]):
+        return True
+    parts = case_file.split("/")[:-1]
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    return any(target == p or target.endswith("/" + p) for p in prefixes)
+
+
+def _node_prefix(case: str, target: str) -> bool:
+    """`檔::類別` 選到 `檔::類別::案名`：節點的檔那段照尾段接（相對、絕對寫法都認），之後的 `::` 段要逐段相同。"""
+    t_file, t_rest = target.split("::", 1)
+    c_file, c_rest = case.split("::", 1) if "::" in case else (case, "")
+    return _file_covered(c_file, [t_file]) and (c_rest == t_rest or c_rest.startswith(t_rest + "::"))
+
+
+def green_covers_case(case: str, args: str, passed: Sequence[str] = (), passed_only: bool = False) -> bool:
+    """GREEN_COVERS_CASE_ID：一次 pytest 綠跑有沒有涵蓋這支紅案。case＝案例 id；args＝綠跑測試子命令之後的參數（runner_args）；
+    passed＝-v 輸出顯示 PASSED 的 id（passed_case_ids）；passed_only＝這次只認 passed、不靠範圍推（結算行有 skipped、
+    命令列看不見的篩選 PYTEST_ADDOPTS、參數太長沒存）。"""
+    case = _norm_node(case)
+    if any(_node_covered(case, [_norm_node(p)]) for p in passed or ()):
+        return True
+    if passed_only or _CASE_BLIND_FILTER_RE.search(_K_EXPR_RE.sub(" ", str(args or ""))):
+        return False
+    targets = _named_targets(args)
+    if targets and not any(_target_covers(case, t) for t in targets):
+        return False
+    segs = _k_segments(args)
+    if segs is None:
+        return True
+    name = case.split("::", 1)[1] if "::" in case else case
+    return any(s and s in name for s in segs)
+
+
+def runner_args(command: str) -> str:
+    """測試子命令之後的參數（_test_runner_args；續行先併、heredoc 內文先剝），樹級綠跑帳記這個。"""
+    return _test_runner_args(_CONTINUATION_RE.sub(" ", strip_heredoc_bodies(str(command or ""))))
+
+
+def green_runs_clear(entry: Dict[str, Any], runs: Sequence[Dict[str, Any]]) -> Tuple[bool, List[str]]:
+    """GREEN_COVERS_CASE_ID：這筆紅被這幾次綠跑清掉多少。runs 每筆有 args、passed、passed_only（見 green_covers_case）、scope（樹級綠跑帳的收據）。
+    回 (整筆清掉, 這次清掉的案例 id)。有案例 id → 逐支看有沒有哪一次綠涵蓋它，全清＝整筆清掉；
+    沒有 id（輸出沒列 FAILED 行）→ 退回指令鍵：有一次綠的解析後範圍（scope）跟紅記下的 test_scope 一樣才整筆清。"""
+    units = red_units(entry)
+    if not units:
+        scope = entry.get("test_scope")
+        keyed = isinstance(scope, dict) and bool(scope.get("steps") or scope.get("sha"))
+        return keyed and any(r.get("scope") == scope for r in runs), []
+    hit = [u for u in units if any(green_covers_case(u, str(r.get("args") or ""), r.get("passed") or (), bool(r.get("passed_only")))
+                                   for r in runs)]
+    return len(hit) == len(units), hit
+
+
 # ─── 同一條指令跑了不只一次測試：每支紅案以最後一次看得出範圍的結果為準 ─────────────────────────────
 # heredoc 內文不是 shell 指令（文件補丁／內嵌 python 常含「git commit」「pytest」字樣）；剝掉再拆段：口令閘不把文字當 commit 段、
 # 紅測記帳不把內文的「import pytest」當成一段測試。只剝內文（起始行 delimiter 之後到第一個結束行，零行內文也算）：起始行 delimiter

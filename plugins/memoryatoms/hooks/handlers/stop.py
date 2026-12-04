@@ -103,6 +103,7 @@ from handlers.stop_usefulness import (  # noqa: F401  搬走的名字原樣留�
 _red_item_lines = lazy_func("handlers.stop_testfail", "_red_item_lines")
 _rerun_scope = lazy_func("handlers.stop_testfail", "_rerun_scope")
 testfail_message = lazy_func("handlers.stop_testfail", "testfail_message")
+reconcile_green_runs = lazy_func("handlers.stop_testfail", "reconcile_green_runs")
 _acceptance_regression_hint = lazy_func("handlers.stop_postmortem", "_acceptance_regression_hint")
 _dpm_instruction = lazy_func("handlers.stop_postmortem", "_dpm_instruction")
 _dpm_marker = lazy_func("handlers.stop_postmortem", "_dpm_marker")
@@ -777,6 +778,14 @@ def _chain_breaker(run: _StopRun) -> bool:
 
 def _red_test_gate(run: _StopRun) -> bool:
     """紅測閘：本 session 自己的紅測還在、最後一則宣告完成 → 擋（回 True）。"""
+    if run.failing:
+        # 規則 GREEN_COVERS_CASE_ID：先拿樹級綠跑帳對一遍（子代理、別的 session 在同一棵樹跑的綠也算）；有清掉就重取、寫 state、留帳
+        cleared = reconcile_green_runs(run.state, run.session_id)
+        if cleared:
+            run.failing = _own_failing_tests(run.state, run.session_id)
+            write_state(run.session_id, run.state)
+            append_guard_log("testfail_scope", {"event": "green_ledger_cleared", "session_id": run.session_id,
+                                                "turn_seq": run.turn_seq, "cleared": cleared[:10], "left": len(run.failing)})
     state, session_id, failing, last_text, stop_count = run.state, run.session_id, run.failing, run.last_text, run.stop_count
     _piggyback = run._piggyback
     # 紅測閘（寫碼守門開或關同一套）：本 session 自己的紅測還在、最後一則宣告完成 → 擋。使用者說「先這樣／跳過」時

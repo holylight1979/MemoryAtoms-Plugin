@@ -54,12 +54,6 @@ from lib.sensitive_gate import sensitive_words, write_fields_text  # noqa: E402
 
 WORKFLOW_DIR = CLAUDE_DIR / "workflow"
 
-# Windows cp950 → UTF-8 (detached subprocess doesn't inherit guardian's encoding)
-if sys.platform == "win32":
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
 # ─── Import shared core from lib/ ───────────────────────────────────────────
 _CLAUDE_ROOT = str(Path(__file__).resolve().parents[1])   # 程式碼用本檔位置，CLAUDE_DIR 只定位資料
 if _CLAUDE_ROOT not in sys.path:
@@ -1166,6 +1160,11 @@ def _legacy_main():
 
 
 if __name__ == "__main__":
+    # Windows cp950 → UTF-8 (detached subprocess doesn't inherit guardian's encoding)
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         if len(sys.argv) >= 4:
             _legacy_main()

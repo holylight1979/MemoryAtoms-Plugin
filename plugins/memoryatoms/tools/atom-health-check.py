@@ -10,13 +10,6 @@ Usage:
   python atom-health-check.py --report --json   JSON 格式輸出
 """
 
-import sys, io
-# Force UTF-8 stdout on Windows (cp950 codepage causes mojibake in JSON output)
-if sys.stdout.encoding != 'utf-8':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-if sys.stderr.encoding != 'utf-8':
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
 import argparse
 import errno
 import json
@@ -35,7 +28,7 @@ from pathlib import Path
 CODE_DIR = Path(__file__).resolve().parent.parent   # 程式碼根：lib.* 從本樹載
 sys.path.insert(0, str(CODE_DIR))
 from lib.project_root import claude_data_dir  # noqa: E402
-from lib.wg_platform import no_window_flags  # noqa: E402
+from lib.wg_platform import force_utf8_stdio, no_window_flags  # noqa: E402
 from lib.i18n import t  # noqa: E402
 from lib.atom_spec import (  # noqa: E402
     is_atom_file, REQUIRED_METADATA, parse_depends, resolve_depends_path, classify_depends_path, depends_base_for_file,
@@ -1057,6 +1050,8 @@ def print_text_report(report: dict):
 
 
 def main():
+    # 主控台預設 cp950 會讓 JSON 輸出亂碼；只在當指令跑時改，被 import 時不動行程的 stdout／stderr
+    force_utf8_stdio(errors="replace")
     parser = argparse.ArgumentParser(description="Atom Health Check")
     parser.add_argument("--validate-refs", action="store_true", help="Check Related references exist")
     parser.add_argument("--fix-refs", action="store_true", help=t("cli.atom_health_check.fix_refs"))

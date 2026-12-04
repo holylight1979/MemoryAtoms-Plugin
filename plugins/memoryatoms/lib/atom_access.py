@@ -61,9 +61,11 @@ from .atom_io import (
     GLOBAL_MEMORY_DIR,
 )
 from . import i18n
+from .atom_spec import is_named_auto_source
 from .memory_server_logic import use_delta
 
-# 本模組合法 source 名單 — atom_io.VALID_SOURCES 的超集（保證任何 atom_io 寫入端皆可呼叫）
+# 本模組合法 source ＝下面清單，或 hook:／tool:／server: 加非空名字（同 atom_io.is_valid_source 的前綴規則；
+# write_atom 把自己的 source 原樣傳來建旁路檔，新工具的名字沒在清單裡也不能讓旁路檔靜默建不起來）
 ACCESS_VALID_SOURCES = frozenset({
     "mcp",
     "hook:atom-inject",          # workflow-guardian.py atom 注入時 increment_read_hits
@@ -215,7 +217,7 @@ def _audit(op: str, source: str, atom_path: Path, **extra: Any) -> str:
 
 
 def _validate_source(source: str) -> None:
-    if source not in ACCESS_VALID_SOURCES:
+    if source not in ACCESS_VALID_SOURCES and not is_named_auto_source(source):
         raise ValueError(f"invalid source for atom_access: {source}")
 
 

@@ -328,7 +328,8 @@ WORKFLOW_RETENTION: List[Dict[str, Any]] = [
      "keep": "30 天", "why": "SessionEnd 同步時已交接到 vcs-sync 佇列；只有 resume 同一 session 才會再讀"},
     {"dir": "verify-ledger", "patterns": ("*.jsonl",), "kind": "age", "param": 14,
      "keep": "14 天（含 .agents.jsonl；_runs/ 另列）",
-     "why": "收尾各閘看 state 裡的收據、不讀這檔，只清各機留下的舊檔"},
+     "why": "收尾各閘看 state 裡的收據；唯一還在寫的 green-runs.jsonl（樹級綠跑帳，紅測閘讀）每次綠跑重寫、自帶筆數上限，"
+            "14 天沒人跑 pytest 綠才會被清，那時帳上的綠也對不到還活著的紅；其餘是各機留下的舊檔"},
     {"dir": "verify-ledger/_runs", "patterns": ("*.json",), "kind": "age", "param": 30,
      "keep": "30 天", "why": "收尾各閘不讀這些檔，只清各機留下的舊檔"},
     {"dir": "usage-snapshots", "patterns": ("*-FAILED.png",), "kind": "age", "param": 30,

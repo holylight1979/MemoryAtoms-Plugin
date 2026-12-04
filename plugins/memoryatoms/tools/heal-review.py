@@ -12,18 +12,15 @@ atom-heal.py 修不好（驗證不過 / needs_human）時會在 memory/_heal_rev
 resolve/dismiss 的裁決資格看 workflow/config.json review.deciders（空＝人人可裁決；與 conflict-review 同源）。
 JSON over stdout；非零 exit code 代表操作失敗。
 """
-import sys, io, json, argparse, subprocess
+import sys, json, argparse, subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-
-if sys.stdout.encoding != "utf-8":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 CODE_DIR = Path(__file__).resolve().parent.parent     # 程式碼根（本檔所在的樹）
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 from lib.project_root import claude_data_dir          # noqa: E402
-from lib.wg_platform import no_window_flags  # noqa: E402
+from lib.wg_platform import force_utf8_stdio, no_window_flags  # noqa: E402
 from lib.i18n import t  # noqa: E402
 CLAUDE_DIR = claude_data_dir()                        # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude）
 MEMORY = CLAUDE_DIR / "memory"
@@ -107,6 +104,7 @@ def emit(obj, as_json, code=0):
 
 
 def main():
+    force_utf8_stdio(errors="replace")   # 只在當指令跑時改主控台編碼，被 import 時不動行程的 stdout／stderr
     ap = argparse.ArgumentParser(description=t("cli.heal_review.description"))
     ap.add_argument("action", choices=["list", "show", "resolve", "dismiss"])
     ap.add_argument("atom", nargs="?")

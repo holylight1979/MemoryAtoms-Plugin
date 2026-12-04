@@ -65,12 +65,6 @@ from wg_evasion import evaluate_session
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from ollama_client import get_client
 
-# Windows cp950 → UTF-8
-if sys.platform == "win32":
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
 
 # ─── Emotion / mixed-sentence patterns（詞表在 lib/ollama_extract_core）─────────
 
@@ -874,6 +868,11 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
 # ─── Entry point ──────────────────────────────────────────────────────────────
 
 def main():
+    # Windows cp950 → UTF-8
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         raw_input = sys.stdin.read()
         ctx = json.loads(raw_input)

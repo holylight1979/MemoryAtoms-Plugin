@@ -32,11 +32,6 @@ for _p in (_CODE_ROOT, str(_HOOKS)):   # hooks/：補送上一場要用 wg_core 
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-if sys.platform == "win32":
-    for _stream in (sys.stdout, sys.stderr):
-        if _stream is not None and hasattr(_stream, "reconfigure"):
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-
 from lib.server_proxy import (PHASE_END, PHASE_START, PHASES, STATE_DIR_REL, SUBMIT_LOCK_WAIT_S,  # noqa: E402
                               ExcludedServer, RemoteServer, ServerProxy, _locked, _now_iso, _parse_ts,
                               session_lock_name)
@@ -142,6 +137,10 @@ def _recover_unfinished(data_root: Path, current_sid: str) -> None:
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        for _stream in (sys.stdout, sys.stderr):
+            if _stream is not None and hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         ctx = json.loads(sys.stdin.read() or "{}")
         session_id = str(ctx.get("session_id") or "")

@@ -32,23 +32,18 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-if sys.stdout.encoding != "utf-8":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-if sys.stderr.encoding != "utf-8":
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
-
 _CODE_ROOT = Path(__file__).resolve().parent.parent   # 程式碼根：lib.* 與兄弟工具從本樹載
 if str(_CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(_CODE_ROOT))
 from lib.project_root import claude_data_dir  # noqa: E402
 from lib.i18n import t  # noqa: E402
+from lib.wg_platform import force_utf8_stdio  # noqa: E402
 
 CLAUDE_DIR = claude_data_dir()                        # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude）
 
@@ -432,6 +427,7 @@ def cmd_undo(args) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    force_utf8_stdio(errors="replace")   # 只在當指令跑時改主控台編碼，被 import 時不動行程的 stdout／stderr
     p = argparse.ArgumentParser(description=t("cli.atom_categorize.description"))
     sub = p.add_subparsers(dest="cmd", required=True)
 

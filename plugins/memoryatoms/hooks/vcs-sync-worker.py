@@ -19,11 +19,6 @@ _HOOKS_DIR = str(Path(__file__).resolve().parent)   # 本檔所在的 hooks/（�
 if _HOOKS_DIR not in sys.path:
     sys.path.insert(0, _HOOKS_DIR)
 
-if sys.platform == "win32":
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-
 from wg_core import append_guard_log, _now_iso  # noqa: E402
 from wg_vcs_sync import (  # noqa: E402
     SyncTarget, collect_sync_targets, read_retired_paths, sync_targets_inline,
@@ -46,6 +41,10 @@ def _account(event: str, ctx: dict, **extra) -> None:
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        for _stream in (sys.stdout, sys.stderr):
+            if hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
     ctx = {}
     try:
         ctx = json.loads(sys.stdin.read() or "{}")

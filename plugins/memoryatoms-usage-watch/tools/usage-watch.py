@@ -56,14 +56,6 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None → 導到 devnull。
-for _name in ("stdout", "stderr"):
-    _s = getattr(sys, _name)
-    if _s is None:
-        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
-    elif hasattr(_s, "reconfigure"):
-        _s.reconfigure(encoding="utf-8", errors="replace")
-
 _CODE_DIR = Path(os.environ.get("WG_CORE_ROOT") or Path(__file__).resolve().parents[3])   # 程式碼根（extensions/usage-watch/tools/ 往上）：語言表從本樹載
 if str(_CODE_DIR) not in sys.path:
     sys.path.insert(0, str(_CODE_DIR))
@@ -797,6 +789,13 @@ def status() -> int:
 
 
 def main() -> int:
+    # pythonw（Task Scheduler 靜默跑）下 sys.stdout/stderr 為 None → 導到 devnull。
+    for _name in ("stdout", "stderr"):
+        _s = getattr(sys, _name)
+        if _s is None:
+            setattr(sys, _name, open(os.devnull, "w", encoding="utf-8", newline="\n"))
+        elif hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=t("ext.usage-watch.cli.description"))
     ap.add_argument("--account-only", action="store_true", help=t("ext.usage-watch.cli.account_only_help"))
     ap.add_argument("--notify", action="store_true", help=t("ext.usage-watch.cli.notify_help"))

@@ -24,10 +24,6 @@ sys.path.insert(0, str(_ROOT / "hooks"))
 from lib.i18n import t  # noqa: E402
 from lib.wg_platform import no_window_flags  # noqa: E402
 
-for _stream in (sys.stdout, sys.stderr):   # Windows 預設編碼印不出中文
-    if hasattr(_stream, "reconfigure"):
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-
 
 def _git(*args: str, cwd: str = "."):
     r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
@@ -46,6 +42,9 @@ def _forget(path: str) -> None:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):   # Windows 預設編碼印不出中文
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="remove-worktree.py", description=t("cli.remove_worktree.description"))
     ap.add_argument("path", help=t("cli.remove_worktree.arg_path"))
     ap.add_argument("--force", action="store_true", help=t("cli.remove_worktree.arg_force"))

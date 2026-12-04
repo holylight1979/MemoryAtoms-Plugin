@@ -20,15 +20,9 @@
     無 --apply＝dry-run（只診斷分級 + L2 出提案，不寫檔）
     --memory-root 修專案層的卡（給 <專案>/.claude/memory）；不給就修全域的卡
 """
-import sys, io, os, json, re, argparse, difflib, hashlib, importlib.util
+import sys, os, json, re, argparse, difflib, hashlib, importlib.util
 from datetime import datetime
 from pathlib import Path
-
-# Windows cp950 → 強制 UTF-8（先於 import atom-health-check，避免它二次包裝）
-if sys.stdout.encoding != "utf-8":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-if sys.stderr.encoding != "utf-8":
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent          # 程式碼根（本檔所在的樹）
 TOOLS = ROOT / "tools"
@@ -38,6 +32,7 @@ sys.path.insert(0, str(ROOT))                          # lib.*
 sys.path.insert(0, str(TOOLS))                         # ollama_client
 from lib.project_root import claude_data_dir           # noqa: E402
 from lib.i18n import t  # noqa: E402
+from lib.wg_platform import force_utf8_stdio  # noqa: E402
 MEMORY = claude_data_dir() / "memory"                  # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude）
 from lib.atom_io import edit_metadata                  # noqa: E402
 from lib.atom_spec import validate_atom_content        # noqa: E402
@@ -282,6 +277,7 @@ def load_layer(memory_root=None):
 
 
 def main():
+    force_utf8_stdio(errors="replace")   # Windows cp950 → UTF-8；只在當指令跑時改，被 import 時不動行程的 stdout／stderr
     ap = argparse.ArgumentParser(description=t("cli.atom_heal.description"))
     ap.add_argument("--atom", required=True, help=t("cli.atom_heal.atom"))
     ap.add_argument("--apply", action="store_true", help=t("cli.atom_heal.apply"))
