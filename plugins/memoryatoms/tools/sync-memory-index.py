@@ -37,6 +37,7 @@ per-level `_INDEX.md`：本地根與範疇根都走（`memory/_local/<階層>/`�
   (default) dry-run，stdout 顯示新內容
   --hierarchical / --legacy  強制核心區渲染模式（預設讀 config）
 索引讀成 0 筆：磁碟上也沒有卡（新安裝）→ 沒東西可同步，exit 0、不動檔；磁碟上有卡 → exit 1（索引壞了，先重建）。
+不推根層的複本（lib/root_publish.publishes_root 為假，例：clone 來、根層不同步的安裝）：根層這些檔是上游的，--check／--write 都印一行就 exit 0、不動檔。
 
 專案層（`--memory-dir <proj>/.claude/memory`，memory_dir ≠ 全域 memory/）走**另一條路**：
 - 專案 MEMORY.md 常是手寫的分區規則檔 → 不整檔覆寫，只 upsert `<!-- atom-catalog -->…<!-- /atom-catalog -->`
@@ -96,6 +97,7 @@ except Exception:
     sync_doc_counts = None
 
 from lib.project_root import claude_data_dir  # noqa: E402
+from lib.root_publish import publishes_root  # noqa: E402
 
 MEMORY_DIR = claude_data_dir() / "memory"   # 使用者資料根（WG_CLAUDE_DIR 或 ~/.claude），和 hooks 同一支算法
 MEMORY_INDEX_NAME = "MEMORY.md"
@@ -917,6 +919,11 @@ def main() -> int:
     memory_path = memory_dir / MEMORY_INDEX_NAME
     local_catalog_path = memory_dir / LOCAL_CATALOG_NAME
     hierarchical = resolve_hierarchical(args.hierarchical)
+
+    # 不推根層的複本（clone 來、根層不同步的安裝）：MEMORY.md、各層 _INDEX.md、語言視圖、計數標記都是上游的檔，這台不改寫也不比對（lib/root_publish）
+    if not is_project_memory_dir(memory_dir) and not publishes_root(claude_root):
+        print(t("cli.sync_memory_index.not_publisher", dir=memory_dir))
+        return 0
 
     rows = drop_mojibake_rows(memory_dir, parse_atom_index(memory_dir))
     if not rows:

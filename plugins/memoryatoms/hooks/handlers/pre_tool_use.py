@@ -39,6 +39,7 @@ check_merge_driver = lazy_func("handlers.pre_tool_use_merge_driver", "check_merg
 check_git_privacy = lazy_func("handlers.pre_tool_use_privacy", "check_git_privacy")
 check_verify_header = lazy_func("wg_verify_header_gate", "check")
 check_temp_path = lazy_func("wg_temp_path_gate", "check")
+check_version_number = lazy_func("wg_version_gate", "check")
 check_scope_change_on_commit = lazy_func("handlers.pre_tool_use_scope_gate", "check_scope_change_on_commit")
 _smell_once_per_turn = lazy_func("handlers.pre_tool_use_smell", "_smell_once_per_turn")
 check_smell_gate = lazy_func("handlers.pre_tool_use_smell", "check_smell_gate")
@@ -309,6 +310,12 @@ def handle_pre_tool_use(input_data: Dict[str, Any], config: Dict[str, Any]) -> N
 
     # 驗證檔檔頭閘（新增進 verify/ 的腳本前 40 行沒寫「守：<路徑>」→ deny，規則 VERIFY_HEADER_GUARD；判定在 hooks/wg_verify_header_gate.py，fail-open）
     deny_reason = check_verify_header(tool_name, tool_input, _cwd, config)
+    if deny_reason:
+        _deny(input_data, config, deny_reason)
+        return
+
+    # 版號閘（寫進程式庫 version.json 的版號沒出現在本回合使用者原話 → deny，規則 VERSION_NEEDS_USER_NUMBER；判定在 hooks/wg_version_gate.py，fail-open）
+    deny_reason = check_version_number(tool_name, tool_input, _cwd, config, _co_state)
     if deny_reason:
         _deny(input_data, config, deny_reason)
         return

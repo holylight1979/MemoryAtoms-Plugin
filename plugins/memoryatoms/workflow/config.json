@@ -332,6 +332,10 @@
     "_doc": "Verify-file header gate (hooks/wg_verify_header_gate.py, rule VERIFY_HEADER_GUARD; guard family): before git commit, a .py / .js newly added to version control in this commit whose path has a segment named verify (conftest.py, __init__.py and anything under cassettes / fixtures are exempt) must have, within its first 40 lines, a line \"Guards: <path>\" (or the zh-TW form) pointing at a file that exists in the repo; otherwise the commit is blocked (one-off scripts belong in the work root or memory/_staging). Existing files, modifications and deletions are not checked; fails open. Only checked when the repo being committed is the memory system's own code repo (including its worktrees), controlled by this key; other projects are not checked unless <repo root>/.claude/workflow/config.json sets {\"verify_header_gate\": {\"enabled\": true}}. Shipped off.",
     "enabled": false
   },
+  "version_gate": {
+    "_doc": "Version gate (hooks/wg_version_gate.py, rule VERSION_NEEDS_USER_NUMBER; guard family): every version number about to be written into the memory system's own version.json (the guardian value in Edit / Write content; an x.y.z token in a Bash / PowerShell command that also mentions version.json or bump-version) must appear verbatim in what the user typed this turn (pasted text and the value already in the file do not count); otherwise the write is denied: the AI lists the current version, the last few releases and three candidates (patch / minor / major), asks with AskUserQuestion, and writes only the number the user said. Only the repo that shares the code root's .git (worktrees included); fails open. Shipped off; true = the user decides every version number on this machine.",
+    "enabled": false
+  },
   "temp_path_gate": {
     "_doc": "Temp-path gate (hooks/wg_temp_path_gate.py, rule TEMP_PATH_OUTSIDE_WORKROOT; guard family): only four kinds of Bash / PowerShell actions are checked: (a) --basetemp and absolute paths assigned to TMPDIR / TEMP / TMP / WG_CLAUDE_DIR / PYTEST_DEBUG_TEMPROOT outside the allowed area; (b) git worktree add targets outside the allowed area, git clone targets whose first-level folder does not exist; (c) mkdir / md / New-Item and the like creating a first-level folder at a drive root (C:\\t, /c/w1); (d) creating or bulk-copying, inside a git work tree, a folder whose name looks temporary (tmp_, _bak, _copy, wt...) and is not covered by .gitignore. Allowed area: %SystemDrive%\\ClaudeWork, the session scratchpad, %TEMP%, <data root>/memory/_staging. Everything else (ordinary file writes, normally named folders under existing folders, cp of a single file) is not checked; fails open. Shipped off; true = enforce this layout on this machine.",
     "enabled": false
@@ -435,7 +439,7 @@
     }
   },
   "vcs_sync": {
-    "_doc": "Silent background version control for the memory folders (hooks/vcs-sync-worker.py). Triggers: a validated harvest, SessionEnd. root_pathspecs are relative to ~/.claude, project_pathspecs to the project root; root_extra_pathspecs (files with count markers that change along with atom writes, such as TECH.md) and org_extra_pathspecs (relative to the organization-layer repo root: weekly usage screenshots, organization tools under tools/, organization settings under config/ such as the AD group table config/roles.json) are non-memory paths that are pushed and pulled automatically as well. git only adds / commits these pathspecs; if the history waiting to be pushed contains non-memory commits, it does not push and leaves a marker. svn adds file by file with exclude applied, then commits. exclude contains memory/_meta/**: settings files such as taxonomy / forbidden-phrases do not go through the automatic memory commit; they ship with the code. A fresh install by tools/install.py turns this off in workflow/config.local.json (\"vcs_sync\": {\"enabled\": false}); upgrades keep whatever the machine had. To turn it on, see Install.md \"Background sync\".",
+    "_doc": "Silent background version control for the memory folders (hooks/vcs-sync-worker.py). Triggers: a validated harvest, SessionEnd, the SessionStart pull. enabled is the master switch: false = none of the root, project and organization layers sync; to turn off one layer set that layer's pathspecs to []. root_pathspecs are relative to ~/.claude, project_pathspecs to the project root, org_pathspecs to the organization memory repo root (org_memory); root_extra_pathspecs (files with count markers that change along with atom writes, such as TECH.md) and org_extra_pathspecs (relative to the organization-layer repo root: weekly usage screenshots, organization tools under tools/, organization settings under config/ such as the AD group table config/roles.json) are non-memory paths that are pushed and pulled automatically as well. git only adds / commits these pathspecs; if the history waiting to be pushed contains non-memory commits, it does not push and leaves a marker. svn adds file by file with exclude applied, then commits. exclude contains memory/_meta/**: settings files such as taxonomy / forbidden-phrases do not go through the automatic memory commit; they ship with the code. A fresh install by tools/install.py turns off the root and project layers in workflow/config.local.json (\"vcs_sync\": {\"root_pathspecs\": [], \"project_pathspecs\": []}), so only the organization layer syncs; upgrades keep whatever the machine had, and the older {\"enabled\": false} an installer wrote is switched to that form once at session start. To turn it on, see Install.md \"Background sync\".",
     "enabled": true,
     "push": true,
     "root_pathspecs": [
@@ -443,6 +447,9 @@
       "_AIDocs/_atoms"
     ],
     "project_pathspecs": [
+      ".claude/memory"
+    ],
+    "org_pathspecs": [
       ".claude/memory"
     ],
     "root_extra_pathspecs": [

@@ -1897,6 +1897,15 @@ RULES["VERIFY_HEADER_GUARD"] = ("git commit 那刻，這次提交新增進版控
                                 "判法在 hooks/wg_verify_header_gate.check，入口 handlers/pre_tool_use（隱私閘之後）。")
 
 
+# ─── 版號閘（PreToolUse Edit／Write／Bash／PowerShell；判法在 hooks/wg_version_gate.py，這裡只登錄規則名與說明） ───
+RULES["VERSION_NEEDS_USER_NUMBER"] = ("記憶系統程式庫 version.json 的版號由使用者定：要寫進去的 guardian 值（Edit／Write 的新內容；"
+                                      "Bash／PowerShell 指令同時提到 version.json 或 bump-version 和 x.y.z 字樣）每個都要逐字出現在本回合"
+                                      "使用者自己打的話裡（貼上的不算、跟檔裡現在的值相同的不算）→ 沒有就擋：先列目前版號、最近幾次發版、"
+                                      "三個候選（升第三碼／第二碼／第一碼）用 AskUserQuestion 問，他說了版號再改。"
+                                      "只管跟程式碼根同一個 .git 的 repo（含 worktree），開關 version_gate.enabled；state 讀不到放行並留 stderr。"
+                                      "判法在 hooks/wg_version_gate.check，入口 handlers/pre_tool_use（驗證檔檔頭閘之後）。")
+
+
 # ─── 暫存路徑閘（PreToolUse Bash／PowerShell；判法在 hooks/wg_temp_path_gate.py，這裡只登錄規則名與說明） ───
 RULES["TEMP_PATH_OUTSIDE_WORKROOT"] = ("Bash／PowerShell 指令只看四類動作，其餘不管："
                                        "(a) 測試暫存：pytest --basetemp、TMPDIR／TEMP／TMP／WG_CLAUDE_DIR／PYTEST_DEBUG_TEMPROOT 賦值（含 export、$env:X=）"
@@ -1997,7 +2006,8 @@ RULE_CLASS: Dict[str, str] = {
     **dict.fromkeys(("COMMIT_ORDER_DECISION_ALWAYS_LOGGED", "ORDER_UNTIL_PUSH", "TEMP_REPO_COMMIT_EXEMPT",
                      "CONFLICT_DECLARED_BY_AI",
                      "OVERVIEW_READONLY_PATHS", "VERIFY_FULL_RUN_NEEDS_USER_ORDER", "VERIFY_SAME_BATCH_ALREADY_GREEN",
-                     "VERIFY_BATCH_BLOCK_ONCE_PER_TURN", "VERIFY_HEADER_GUARD", "TEMP_PATH_OUTSIDE_WORKROOT"), "不在範圍"),
+                     "VERIFY_BATCH_BLOCK_ONCE_PER_TURN", "VERIFY_HEADER_GUARD", "TEMP_PATH_OUTSIDE_WORKROOT",
+                     "VERSION_NEEDS_USER_NUMBER"), "不在範圍"),
 }
 RULE_MODE: Dict[str, str] = {name: BLOCK if name in RULE_CLASS else REMIND for name in RULES}
 

@@ -1,7 +1,8 @@
 """wg_vcs_sync.py — 記憶庫背景上版控（git 精確檔集 commit + push 快照守門；svn --xml add/delete/--depth empty commit）。
 
 分三層：
-  1. 目標集：`collect_sync_targets(cwd, config)` → 根層 memory/（含本地卡 memory/_local/）+ 相容期的舊本地根 _AIDocs/_atoms/、專案 .claude/memory/；
+  1. 目標集：`collect_sync_targets(cwd, config)` → 根層 memory/（含本地卡 memory/_local/）+ 相容期的舊本地根 _AIDocs/_atoms/、專案 .claude/memory/、
+     組織層記憶 repo 的 .claude/memory/（三層各一組 pathspec：root_／project_／org_pathspecs，設成空清單＝那一層不同步）；
      每個記憶目錄各自以 `find_vcs_root` 找最近的 VCS 根（巢狀 repo 取最近者），pathspec 轉成相對該根。
   2. 鎖與請求交接：`workflow/vcs-sync/<root-hash>.lock` 靠 OS 互斥（msvcrt.locking / fcntl.flock），檔內 pid
      只給 stop.py 的活鎖判定看；每次請求先持久化成 `<root-hash>.req/<uuid>.json` 再取鎖，取不到就退出。
@@ -78,6 +79,7 @@ LOG_PATH = CLAUDE_DIR / "Logs" / "vcs-sync.log"
 LEDGER_DIR = WORKFLOW_DIR / "harvest-ledger"
 
 DEFAULTS: Dict[str, Any] = {
+    # 總開關：false＝根層、專案層、組織層三層都不同步（插件版 workflow/config.plugin.json 靠它全關）；只關某一層就把那層的 pathspecs 設成 []
     "enabled": True,
     "push": True,
     # memory 已涵蓋本地卡新址 memory/_local/；_AIDocs/_atoms 是相容期的舊本地根——搬卡那筆提交的「刪除」那一半在這個
@@ -85,6 +87,8 @@ DEFAULTS: Dict[str, Any] = {
     # 所有機器的舊夾都清空後，再與 workflow/config.json、_keep_vanished_legacy_local 一起拿掉
     "root_pathspecs": ["memory", "_AIDocs/_atoms"],
     "project_pathspecs": [".claude/memory"],
+    # 組織層記憶 repo（config org_memory）的記憶目錄，相對 repo 根；與專案層分開設，新安裝關掉根層與專案層時組織層照常收新卡
+    "org_pathspecs": [".claude/memory"],
     # 根層非記憶但隨 atom 寫入連動的檔（sync_doc_counts 的計數標記）：只進 pathspec、不進 mem_dirs
     "root_extra_pathspecs": list(COUNT_MARKER_DOCS),
     # 組織層 repo 根的非記憶路徑：週用量截圖、組織工具（tools/）、組織設定（config/，例 AD 群組對照表 config/roles.json）。
@@ -145,17 +149,19 @@ class SyncTarget:
 
 def collect_sync_targets(cwd: str, config: Dict[str, Any],
                          claude_dir: Optional[Path] = None) -> List[SyncTarget]:
-    """根層 + 專案層記憶目錄 → 依 VCS 根分組。記憶目錄不存在或不在任何 VCS 內者略過。"""
+    """根層 + 專案層 + 組織層記憶目錄 → 依 VCS 根分組。記憶目錄不存在或不在任何 VCS 內者略過；某層的 pathspecs 是 [] 就沒有那層。"""
     vs = vcs_sync_config(config)
     base_root = claude_dir or CLAUDE_DIR
     bases: List[tuple] = [(base_root, vs["root_pathspecs"])]
-    proj = find_project_root(cwd) if cwd else None
-    if proj and proj.resolve() != base_root.resolve():
-        bases.append((proj, vs["project_pathspecs"]))
-    # 組織層記憶 repo（config org_memory）：與專案層同 pathspec；已是當前專案根就不重複
     org = org_memory_root()
-    if org and org.is_dir() and all(org.resolve() != b.resolve() for b, _s in bases):
-        bases.append((org, vs["project_pathspecs"]))
+    org = org if org and org.is_dir() else None
+    proj = find_project_root(cwd) if cwd else None
+    # 當前專案就是組織層 repo（在組織層記憶 repo 裡開 session）：算組織層、讀 org_pathspecs，不當專案層再列一次
+    if proj and proj.resolve() != base_root.resolve() and not (org and proj.resolve() == org.resolve()):
+        bases.append((proj, vs["project_pathspecs"]))
+    # 組織層記憶 repo（config org_memory）：讀 org_pathspecs，與專案層分開設；跟根層同一處就不重複
+    if org and all(org.resolve() != b.resolve() for b, _s in bases):
+        bases.append((org, vs["org_pathspecs"]))
 
     targets: Dict[str, SyncTarget] = {}
     for base, specs in bases:
@@ -176,10 +182,11 @@ def collect_sync_targets(cwd: str, config: Dict[str, Any],
             if rel not in t.pathspecs:
                 t.pathspecs.append(rel)
                 t.mem_dirs.append(mem_dir.resolve())
-    # 組織層 repo 另收非記憶路徑（週用量截圖、組織工具、組織設定）
-    org_t = targets.get(org.resolve().as_posix().lower()) if org and org.is_dir() else None
+    # 組織層 repo 另收非記憶路徑（週用量截圖、組織工具、組織設定）；org_pathspecs 是 [] 時沒有組織層目標，這些也不收
+    org_t = targets.get(org.resolve().as_posix().lower()) if org else None
     _add_extra_pathspecs(org_t, vs["org_extra_pathspecs"])
-    root_t = _root_target(targets, base_root)
+    # 根層不同步（root_pathspecs 是 []）就沒有根層目標：計數標記文件也不收，免得掛到跟根層同一個 git 根的專案目標上
+    root_t = _root_target(targets, base_root) if vs["root_pathspecs"] else None
     _keep_vanished_legacy_local(root_t, base_root, vs["root_pathspecs"])
     # 根層同理：atom 寫入連動的文件計數標記（TECH.md 等）跟索引一起自動上，否則每寫一顆 atom 留髒檔等人手動 commit
     _add_extra_pathspecs(root_t, vs["root_extra_pathspecs"])

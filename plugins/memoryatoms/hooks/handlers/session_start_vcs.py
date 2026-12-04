@@ -3,6 +3,8 @@ handlers/session_start_vcs.py — SessionStart 的記憶庫版控（同步、衝
 
 做什麼：開場時背景起拉取同步與來源回填；回報未 push／拉入／索引衝突（git 與 SVN）／衍生檔退出版控／
 本人 personal 卡的版控缺口。這些都是唯讀或 fail-open 的提示，異常才出行。
+拉取之前先把舊安裝器寫的「背景同步整個關掉」轉成只關根層與專案層（lib/root_publish.migrate_install_sync_off，每台只判一次），
+轉了就在版控同步那段記一行 report。
 誰叫它：handlers/session_start.py 的 handle_session_start；session_start_index.py 取用衍生檔名單。
 """
 
@@ -15,7 +17,7 @@ from typing import Any, Dict, List, Tuple
 from wg_core import (
     CLAUDE_DIR, CODE_DIR, WORKFLOW_DIR, MEMORY_DIR,
     _atom_debug_error,
-    find_vcs_root, find_svn_root, memory_dir_candidates,
+    find_vcs_root, find_svn_root, memory_dir_candidates, load_config,
 )
 from wg_platform import no_window_flags, background_spawn_kwargs, paste_command  # noqa: E402
 _MERGE_CMD = paste_command(CODE_DIR / "tools" / "merge-atom-index.py")   # 提示裡給人貼的合併指令（實際直譯器＋腳本絕對路徑）
@@ -54,11 +56,30 @@ def _scope(state, path) -> str:
     return scope_of_path(state, path, CLAUDE_DIR)
 
 
+_sync_scope_migrated = False   # 這個行程開場轉換過舊設定：_spawn_pull_sync 拿不到 state，由 _unpushed_advisory 補記那一行
+
+
+def _migrate_sync_scope() -> bool:
+    """舊安裝器的 vcs_sync {"enabled": false} 轉成只關根層與專案層（lib/root_publish.migrate_install_sync_off；讀寫失敗它自己 stderr 一行）。
+    轉了回 True 並記下來；載不到模組或意外 → atom-debug log、回 False，不擋開場。"""
+    global _sync_scope_migrated
+    try:
+        from root_publish import migrate_install_sync_off   # lib/（wg_core 已放進 sys.path）
+        _sync_scope_migrated = bool(migrate_install_sync_off(CLAUDE_DIR))
+    except Exception as e:
+        _atom_debug_error("session_start:migrate_sync_scope", e)
+        return False
+    return _sync_scope_migrated
+
+
 def _spawn_pull_sync(session_id: str, cwd: str, config: Dict[str, Any]) -> int:
     """SessionStart 的拉取觸發：`vcs_sync.enabled` 且 `vcs_sync.pull.enabled` 才 spawn（reason="pull"）。
+    先轉舊安裝器的同步設定（_migrate_sync_scope）；轉了就重讀設定，這一場的拉取就照新設定（組織層照常拉）。
     fail-open：任何失敗只進 atom-debug log（spawn 自己會留 `.unpushed`／last_error 給 advisory）。回 pid（0＝未起）。"""
     try:
         import wg_vcs_sync as _vs
+        if _migrate_sync_scope():
+            config = load_config()
         vs = _vs.vcs_sync_config(config or {})
         if not vs.get("enabled", True) or not (vs.get("pull") or {}).get("enabled", True):
             return 0
@@ -131,7 +152,9 @@ def _unpushed_advisory(session_id: str = "", spawn=None, state=None) -> list:
     也在跑的 root 只報「會接手」；其餘孤兒 root 當場用 spawn_vcs_sync（spawn 可注入）補跑一支背景 worker，行裡報 pid 或起不來。
     除了清已解決的標記／last_error、移除資料夾已不存在的 root 登記（wg_vcs_sync.forget_root）外只讀不寫；單一 root 失敗不影響其他 root——沒有 upstream / 不是 repo /
     git 不在都算正常（查不到 ahead 就不報 ahead）。
+    開場的 _spawn_pull_sync 轉換過舊同步設定（_sync_scope_migrated）→ 先記一行 report（它拿不到 state，在這裡補記）。
     """
+    global _sync_scope_migrated
     try:
         import subprocess
         from pathlib import Path as _P
@@ -154,6 +177,11 @@ def _unpushed_advisory(session_id: str = "", spawn=None, state=None) -> list:
             return r.returncode == 0, (r.stdout or "").strip()
 
         lines = []
+        if _sync_scope_migrated:
+            _sync_scope_migrated = False
+            lines.append(alert_line(state, "Sync", "~/.claude:sync_scope", "report", "root",
+                                    i18n.t("hook.session_start_vcs.sync_scope_migrated",
+                                           path=(CLAUDE_DIR / "workflow" / "config.local.json").as_posix())))
         recover: List[Tuple[int, str, int, Any, str]] = []   # (lines 位置, label, 筆數, SyncTarget)
         for root, info in entries:
             vcs = info.get("vcs", "git")

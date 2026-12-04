@@ -42,7 +42,7 @@ metadata:
 2. **If there are no write conflicts, work in place; do not make copies.** Open a copy in only three cases (always `git worktree add`; never clone the whole repo, copytree it, or unpack a whole tree with `git archive`): several pieces must change the same set of files at once, a rehearsal must not touch the live setup, or an isolated test needs a fake home directory or fake data root. Always open it at `%SystemDrive%\ClaudeWork\<topic>\<id>\` (macOS/Linux `/tmp/ClaudeWork/...`) and delete it when done. Do not use the Agent tool's `isolation: worktree` or `claude --worktree`: they build the worktree inside the project at `.claude/worktrees/`, which leaves scratch folders in the project; if you need isolation, run `git worktree add` into ClaudeWork yourself.
 3. **Keep scratch files separate**: the main session and all sub-agents share one scratchpad, and same-named files overwrite each other. For small files, give each piece its own subfolder under the scratchpad; working copies go under ClaudeWork (see the previous item).
 4. **Memory writes one at a time**: several concurrent `atom_write` calls overwrite each other's index. Put pieces that write cards in order, or hand the writing back to the main session.
-5. **Heavy, machine-eating work runs about 6 pieces at once** (full copies with wide tests, deep scans of a whole tree, runs that exercise hooks). Queue the rest. This is a machine-resource limit, not a quota.
+5. **How many heavy, machine-eating pieces run at once depends on this machine's CPU, disk and memory** (full copies with wide tests, deep scans of a whole tree, runs that exercise hooks). If the user's personal file gives a number, follow it; otherwise start with a few, watch the machine's load and add more, and queue the rest. This is a machine-resource limit, not a quota.
 
 ## 4. The work order (one per piece)
 
@@ -81,7 +81,7 @@ Brake: if the same failure is fixed twice and still fails, stop on that item, pu
 
 ## 7. Speeding up mid-run (the user says "split it more", "can you go faster", "too slow")
 
-The user means: it has run a long time, and you should judge on your own how to split off the unfinished work. Everything else stays the same: no collisions, no drifting, no habitual full-suite runs, models per the table, heavy work about 6 at once.
+The user means: it has run a long time, and you should judge on your own how to split off the unfinished work. Everything else stays the same: no collisions, no drifting, no habitual full-suite runs, models per the table, heavy work sized to the machine's resources.
 
 1. First use SendMessage to ask the running agents what is done, what is left, and which files they are editing now. The message arrives at their next tool call.
 2. Split the part they have not touched into new pieces and dispatch them, and tell the running agent its scope has shrunk and what went to others. Files it is editing now are not handed out.

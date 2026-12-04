@@ -2,7 +2,7 @@
 handlers/session_start_index.py — SessionStart 的索引自癒與 MEMORY.md 重生
 
 做什麼：開場時索引檔不在或比記憶卡舊就就地重建（索引是衍生檔，能從 atom 重生）、
-根層個人卡登記還沒分流就跑一次分流；依角色動態重寫專案的 MEMORY.md。
+根層個人卡登記還沒分流就跑一次分流、不推根層的機器有卡沒登記就登記進本機索引；依角色動態重寫專案的 MEMORY.md。
 誰叫它：handlers/session_start.py 的 handle_session_start（讀索引前、候選池建好後）。
 """
 
@@ -14,7 +14,7 @@ from typing import List, Optional, Tuple
 
 from wg_core import CODE_DIR, MEMORY_DIR, MEMORY_INDEX, _atom_debug_error
 from wg_platform import no_window_flags, paste_command
-from atom_index_json import has_indexable_cards   # lib/：磁碟上有沒有該登記的卡
+from atom_index_json import has_indexable_cards, shared_index_frozen   # lib/：磁碟上有沒有該登記的卡、這台改不改共用索引
 import i18n   # lib/：給人看的提示走語言表
 from handlers._shared import _MEMORY_MD_AUTO_HEADER
 from handlers.session_start_vcs import _DERIVED_DIR_NAMES, _rebuild_manual, _under_claude_dir, _scope   # 衍生檔名單與退出版控判斷的單一出處
@@ -69,6 +69,30 @@ def _split_personal_if_pending(memory_dir: Path, state=None) -> str:
         cmd = paste_command(CODE_DIR / "tools" / "sync-atom-index.py")
         return alert_line(state, "Index", "personal_split", "done", "root", i18n.t("hook.session_start_index.split_failed", err=e, cmd=cmd), i18n.t("hook.phase_alerts.fix.x09", cmd=cmd))
     return alert_line(state, "Index", "personal_split", "report", "root", i18n.t("hook.session_start_index.split_done"))
+
+
+def _register_machine_cards_if_pending(memory_dir: Path, state=None) -> str:
+    """不推根層的機器：根層有卡沒登記進任何一份索引、或本機索引有列的檔已不在 → 跑一次重建，回要顯示的一行。
+    新的寫入規則下重建只把共用索引沒有的列寫進本機索引（共用索引與鏡像不動），檔不在的本機列一併清掉。
+    用途：只拉不推的機器把舊版改寫過的共用索引還原後，這台自己寫的卡在這裡回到索引。
+    結果看重建後的狀態，不看 exit code：共用索引本身跟卡片的漂移（上游的事）也會讓工具回 1。"""
+    try:
+        from atom_index_json import machine_rows_pending
+        if not machine_rows_pending(memory_dir):
+            return ""
+        import subprocess as _sp
+        r = _sp.run([sys.executable, str(CODE_DIR / "tools" / "sync-atom-index.py"),
+                     "--memory-dir", str(memory_dir), "--rebuild"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                    creationflags=no_window_flags())
+        if machine_rows_pending(memory_dir):
+            cmd = paste_command(CODE_DIR / "tools" / "sync-atom-index.py")
+            return alert_line(state, "Index", "machine_rows", "done", "root", i18n.t("hook.session_start_index.machine_not_registered", err=(r.stderr or '').strip()[:200], cmd=cmd), i18n.t("hook.phase_alerts.fix.x12", cmd=cmd))
+    except Exception as e:  # noqa: BLE001
+        _atom_debug_error("session_start:machine_rows", e)
+        cmd = paste_command(CODE_DIR / "tools" / "sync-atom-index.py")
+        return alert_line(state, "Index", "machine_rows", "done", "root", i18n.t("hook.session_start_index.machine_failed", err=e, cmd=cmd), i18n.t("hook.phase_alerts.fix.x12", cmd=cmd))
+    return alert_line(state, "Index", "machine_rows", "report", "root", i18n.t("hook.session_start_index.machine_done"))
 
 
 def _sync_shipped_cards(memory_dir: Optional[Path], state=None) -> Tuple[str, bool]:
@@ -129,9 +153,12 @@ def _rebuild_index(memory_dir: Optional[Path], force: str = "", state=None) -> s
     stale = force   # 出廠卡剛增刪改（force 是原因）：跳過下面的判斷直接重建，再重生 MEMORY.md 與各層 _INDEX.md
     if force:
         pass
-    elif json_path.exists() and md_path.exists():
+    elif json_path.exists() and (md_path.exists() or shared_index_frozen(memory_dir)):
+        # 不推根層的機器不寫鏡像（共用索引與鏡像這台不改寫）：鏡像缺檔不重生，照樣只做下面兩項
         if _under_claude_dir(memory_dir):
-            return _split_personal_if_pending(memory_dir, state=state)
+            split = _split_personal_if_pending(memory_dir, state=state)
+            machine = _register_machine_cards_if_pending(memory_dir, state=state)
+            return " ".join(x for x in (split, machine) if x)
         stale = _index_stale_reason(memory_dir, json_path)
         if not stale:
             return ""

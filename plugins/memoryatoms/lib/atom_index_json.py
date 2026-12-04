@@ -22,6 +22,8 @@ entry（optional）：卡片 frontmatter `- Entry:` 的切入點代號標記，f
 - save_index_with_mirror(mem_dir, data)：JSON 先、md 鏡像後，兩份由同一份 data 產生
 - regenerate_atom_index_md(mem_dir) -> 同步重生 _ATOM_INDEX.md 作為人類可讀 deprecated view
 - has_indexable_cards(mem_dir) -> bool：磁碟上有沒有該登記的卡（索引讀成 0 筆時分「還沒有卡」與「索引壞了」）
+- shared_index_frozen(mem_dir) -> bool：根層且這台不推根層 → 共用索引與鏡像不改寫，改登記本機索引
+- machine_rows_pending(mem_dir) -> bool：不推根層的機器有卡沒登記、或本機列的檔已不在（開場判，要跑一次登記）
 - index_lock(mem_dir)：這層索引的跨行程寫鎖（可重入；逾時告警後照做）
 
 換檔與讀檔對 PermissionError 稍等重試（Windows：別的行程正開著索引讀時 os.replace 會 WinError 5，
@@ -40,6 +42,14 @@ entry（optional）：卡片 frontmatter `- Entry:` 的切入點代號標記，f
 個人卡登記：根層 memory/personal/<user>/ 的卡照 .gitignore 放行名單進版控，secret/ 一律不進；不管進不進，登記都不放共用索引，
 否則 secret 卡名與別人沒上傳的卡名會隨 repo 外流、別台留懸空列。登記存在不進版控的 memory/personal/_personal_index.json，
 各機自己從卡片補：load 疊回、save 分流，鏡像 _ATOM_INDEX.md 也不列，呼叫端看到的仍是一份完整索引。專案層的 personal 跟著專案 repo 走，不分流。
+
+本機索引（只對根層）：不推根層的機器（lib/root_publish.publishes_root 為 False，見 shared_index_frozen）
+不改寫進版控的共用索引 _atom_index.json 與鏡像 _ATOM_INDEX.md——從發佈 repo clone 來的 ~/.claude 是那個 repo 的複本，
+改了它們，不提交則升級被擋（程式樹不乾淨），提交了則跟上游互撞。這台自己寫的卡登記進不進版控的
+memory/_machine_index.json（形狀同共用索引）：save 時共用索引已有的卡名丟掉、其餘寫進本機索引；load 時把卡名
+不在共用索引的列疊回去（同名以共用索引為準，上游更新後本機舊列不會蓋過）。磁碟上有卡卻哪份索引都沒登記、
+或本機列的檔已不在，由 machine_rows_pending 判、開場跑 sync-atom-index --rebuild 收斂。
+推根層的機器寫入時把本機索引的列（load 已疊進來）一起寫進共用索引，寫完刪掉本機索引。
 """
 
 from __future__ import annotations
@@ -92,6 +102,9 @@ def _generated_language() -> str:
 PERSONAL_DIR = "personal"
 PERSONAL_INDEX_JSON = "_personal_index.json"   # 不能叫 _atom_index.json：find_index_dir 往上找索引根時會停在 personal/
 PERSONAL_ROW_PREFIX = "memory/personal/"       # 根層索引裡私人卡的 path 前綴
+MACHINE_INDEX_JSON = "_machine_index.json"     # 根層本機索引：不推根層的機器自己寫的卡（不進版控，見檔頭）
+ROOT_MEMORY_PREFIX = "memory/"                 # 根層索引 path 的記憶樹前綴；本機列的檔不在時開場重建收得掉的範圍
+_TRIGGER_LINE_RE = re.compile(r"^- Trigger:\s*(.+)$", re.MULTILINE)   # 同 tools/sync-atom-index.py：它認得的卡才算該登記
 SCHEMA_VERSION = "1.0"
 TRIGGER_MAX_LEN = 30  # validate_index 與 write funnel 共用（寫入當下即驗，不留到後續操作才爆）
 BUSY_RETRIES = 5      # 索引被別的行程開著時最多試幾次
@@ -293,16 +306,28 @@ def load_personal_rows(mem_dir: Path, *, strict: bool = False) -> List[Any]:
     return data["atoms"] if data else []
 
 
+def load_machine_rows(mem_dir: Path, *, strict: bool = False) -> List[Any]:
+    """根層本機索引的條目（不推根層的機器自己寫的卡）；沒有這份檔或內容壞了 → []。
+    原樣回檔裡的列，不濾掉共用索引已有的卡名：要完整一份索引的呼叫端走 load_atom_index_json。"""
+    data = _read_index_file(Path(mem_dir) / MACHINE_INDEX_JSON, strict)
+    return data["atoms"] if data else []
+
+
 def load_atom_index_json(mem_dir: Path, *, strict: bool = False) -> Dict[str, Any]:
-    """Load _atom_index.json 並疊上本機私人索引; missing／JSON 壞／形狀不對 → empty.
+    """Load _atom_index.json 並疊上本機索引與本機私人索引; missing／JSON 壞／形狀不對 → empty.
 
     檔在卻讀不到（重試完仍被別的行程鎖著、權限）：預設回空索引（讀取端 fallback）；strict=True 改丟 OSError——
     要整份寫回的呼叫端拿空索引去寫，等於把一份好好的索引抹掉。內容壞掉（合併衝突標記、手改壞）兩種模式都回空索引：
     那份本來就讀不回條目，--add-from-frontmatter／--rebuild 從磁碟重生是文件寫明的復原路徑（MultiMachineMemorySync.md）。
-    共用索引壞掉時不疊私人列：呼叫端靠「條目為空」退回 _ATOM_INDEX.md。"""
+    共用索引壞掉時不疊本機列與私人列：呼叫端靠「條目為空」退回 _ATOM_INDEX.md。
+    本機索引檔在就疊（不管這台現在推不推根層，換過設定也不漏）：只疊卡名不在共用索引的列，同名以共用索引為準。"""
     data = _read_index_file(mem_dir / ATOM_INDEX_JSON, strict)
     if data is None:
         return _empty_index()
+    machine = load_machine_rows(mem_dir, strict=strict)
+    if machine:
+        names = {a.get("name") for a in data["atoms"] if isinstance(a, dict)}
+        data["atoms"] = data["atoms"] + [a for a in machine if isinstance(a, dict) and a.get("name") not in names]
     personal = load_personal_rows(mem_dir, strict=strict)
     if personal:
         # 舊版機器可能把舊列推回共用索引：同路徑以本機這份為準，不重複
@@ -321,6 +346,18 @@ def _is_root_layer(mem_dir: Path) -> bool:
         return Path(mem_dir).resolve() == (claude_data_dir() / "memory").resolve()
     except OSError:
         return False
+
+
+def shared_index_frozen(mem_dir: Path) -> bool:
+    """根層、而且這台不推根層（lib/root_publish.publishes_root）→ True：進版控的共用索引 _atom_index.json 與鏡像
+    _ATOM_INDEX.md 這台一律不改寫，共用索引沒有的列寫進本機索引 _machine_index.json。其他層、推根層的機器 → False。"""
+    if not _is_root_layer(mem_dir):
+        return False
+    try:
+        from .root_publish import publishes_root
+    except ImportError:  # 頂層模組載入（hooks／CLI 把 lib 加進 sys.path）
+        from root_publish import publishes_root
+    return not publishes_root()   # 根層＝資料根的 memory/，資料根就是它的上一層
 
 
 def is_personal_row(a: Any) -> bool:
@@ -342,13 +379,59 @@ def _split_personal(mem_dir: Path, data: Dict[str, Any]) -> tuple:
     return {**data, "atoms": [a for a in data["atoms"] if not is_personal_row(a)]}, personal
 
 
-def _save_personal_rows(mem_dir: Path, rows: List[Any]) -> None:
-    """沒有私人卡也沒有這份檔 → 不建；刪到一筆不剩要寫空表，不然刪掉的列會被疊回來。"""
-    p = mem_dir / PERSONAL_DIR / PERSONAL_INDEX_JSON
+def _save_side_index(p: Path, rows: List[Any]) -> None:
+    """本機旁索引（私人索引、本機索引）落檔：沒有列也沒有這份檔 → 不建；刪到一筆不剩要寫空表，不然刪掉的列會被疊回來。"""
     if not rows and not p.exists():
         return
     p.parent.mkdir(parents=True, exist_ok=True)
     _write_text_lf(p, json.dumps({"version": SCHEMA_VERSION, "atoms": rows}, ensure_ascii=False, indent=2))
+
+
+def _save_personal_rows(mem_dir: Path, rows: List[Any]) -> None:
+    _save_side_index(mem_dir / PERSONAL_DIR / PERSONAL_INDEX_JSON, rows)
+
+
+def _shared_names_for_frozen_save(mem_dir: Path) -> set:
+    """不推根層的機器寫入前，磁碟上共用索引的卡名（這些列不進本機索引）。
+
+    檔在卻讀不到 → stderr 一行、丟 OSError；缺檔或內容壞 → 同樣不寫：分不出哪些列是共用的，把整批當本機列寫出去
+    會在本機索引留一份全庫複本；而且這時 load 回的是空索引，呼叫端手上的 data 沒疊本機列，照寫會把本機索引抹成只剩這幾筆。
+    這台不改寫共用索引，復原是從版控還原它（git checkout -- memory/_atom_index.json）或升級。"""
+    p = mem_dir / ATOM_INDEX_JSON
+    try:
+        data = _read_index_file(p, strict=True)
+    except OSError as e:
+        print(f"[atom_index_json] index not rewritten: {e}", file=sys.stderr)
+        raise
+    if data is None:
+        msg = i18n.t("hook.atom_index_json.frozen_shared_unusable", path=p)
+        print(msg, file=sys.stderr)
+        raise OSError(msg)
+    return {a.get("name") for a in data["atoms"] if isinstance(a, dict)}
+
+
+def _save_frozen(mem_dir: Path, shared: Dict[str, Any], personal: Optional[List[Any]]) -> None:
+    """不推根層的機器：共用索引與鏡像一個位元組都不動；私人列照舊進私人索引，其餘列中卡名在共用索引的丟掉、
+    其他寫進本機索引。先讀共用索引的卡名再寫任何檔：讀不到就整筆不寫。"""
+    shared_names = _shared_names_for_frozen_save(mem_dir)
+    if personal is not None:
+        _save_personal_rows(mem_dir, personal)
+    rows = [a for a in shared["atoms"] if not (isinstance(a, dict) and a.get("name") in shared_names)]
+    _save_side_index(mem_dir / MACHINE_INDEX_JSON, rows)
+
+
+def _drop_machine_index(mem_dir: Path) -> None:
+    """推根層的機器剛把整份寫進共用索引（本機索引的列 load 時已疊進 data）→ 刪掉本機索引。
+    刪不掉只 stderr、不丟：共用索引已經寫成了；留著的檔下次寫入再刪，在那之前這次刪掉的本機列會被 load 疊回來。"""
+    p = mem_dir / MACHINE_INDEX_JSON
+    if not p.exists():
+        return
+    try:
+        retry_busy(p.unlink)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(i18n.t("hook.atom_index_json.machine_index_not_removed", path=p, error=e), file=sys.stderr)
 
 
 def _is_indexable_personal_card(card: Path, personal: Path) -> bool:
@@ -368,19 +451,65 @@ def _is_indexable_personal_card(card: Path, personal: Path) -> bool:
 def personal_split_pending(mem_dir: Path) -> bool:
     """根層個人卡登記要重新分流：共用索引裡還有私人列（這台剛升級、或舊版機器推回來），
     或個人卡在磁碟上、本機索引卻沒有它（pull 來的新卡、私人索引被清掉）。
-    開場每次判一次，只比對索引文字、列兩層資料夾，不解析共用索引。"""
+    開場每次判一次，只比對索引文字、列兩層資料夾，不解析共用索引。
+    不推根層的機器不改寫共用索引，搬不掉裡面的私人列（那是推根層的機器的事），不算要分流，否則開場每次都跑一趟、每次都警告。"""
     if not _is_root_layer(mem_dir):
         return False
     try:
         text = retry_busy(lambda: (mem_dir / ATOM_INDEX_JSON).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return False
-    if f'"path": "{PERSONAL_ROW_PREFIX}' in text:
+    if f'"path": "{PERSONAL_ROW_PREFIX}' in text and not shared_index_frozen(mem_dir):
         return True
     names = {a.get("name") for a in load_personal_rows(mem_dir) if isinstance(a, dict)}
     personal = mem_dir / PERSONAL_DIR
     cards = [*personal.glob("*/*.md"), *personal.glob("*/secret/*.md")]
     return any(p.stem not in names and _is_indexable_personal_card(p, personal) for p in cards)
+
+
+def _has_trigger_line(card: Path) -> bool:
+    """卡片有 sync-atom-index 認得的 Trigger 行；讀不到、解不開（它也會跳過）→ False。"""
+    try:
+        return bool(_TRIGGER_LINE_RE.search(card.read_text(encoding="utf-8-sig")))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _iter_core_card_files(mem_dir: Path):
+    """根層核心範疇的卡檔候選：memory/ 底下，略過 personal/、_ 開頭的資料夾（含已退場的本地區 _local/）與
+    atom_spec.SKIP_DIRS，檔名略過 _、SPEC_ 開頭與 MEMORY.md。邊走邊剪枝，不走進向量庫之類的大資料夾。"""
+    try:
+        from .atom_spec import MEMORY_INDEX, SKIP_DIRS, SKIP_PREFIXES
+    except ImportError:  # 頂層模組載入（wg_core / CLI sys.path.insert）
+        from atom_spec import MEMORY_INDEX, SKIP_DIRS, SKIP_PREFIXES
+    for dirpath, dirnames, filenames in os.walk(mem_dir):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("_")]
+        for fn in filenames:
+            if fn.endswith(".md") and fn != MEMORY_INDEX and not fn.startswith(SKIP_PREFIXES):
+                yield Path(dirpath) / fn
+
+
+def machine_rows_pending(mem_dir: Path) -> bool:
+    """不推根層的機器要跑一次登記（開場判，sync-atom-index --rebuild 收斂）：
+    - 根層核心範疇有該登記的卡（有 Trigger 行），卡名卻不在共用、本機、私人任何一份索引（例：解套時被還原掉的共用索引改動）；
+    - 本機索引有列的檔已不在（只看 memory/ 底下的：重建只對掃過的根下刪除結論，範圍外的收不掉，算了會每次開場都跑）。
+    其他層、推根層的機器 → False；共用索引缺或壞 → False（登記也寫不進去，save 會拒寫；缺檔由開場的重建報）。
+    成本：讀三份索引的卡名、走一趟剪過枝的 memory/；卡片內容只讀卡名沒登記的那幾張。"""
+    mem_dir = Path(mem_dir)
+    if not shared_index_frozen(mem_dir):
+        return False
+    shared = _read_index_file(mem_dir / ATOM_INDEX_JSON, strict=False)
+    if shared is None:
+        return False
+    machine = [a for a in load_machine_rows(mem_dir) if isinstance(a, dict)]
+    root = mem_dir.parent
+    for a in machine:
+        rel = _norm_index_path(a.get("path"))
+        if rel.startswith(ROOT_MEMORY_PREFIX) and not (root / rel).exists():
+            return True
+    rows = shared["atoms"] + machine + load_personal_rows(mem_dir)
+    names = {a.get("name") for a in rows if isinstance(a, dict)}
+    return any(card.stem not in names and _has_trigger_line(card) for card in _iter_core_card_files(mem_dir))
 
 
 def has_indexable_cards(mem_dir: Path) -> bool:
@@ -405,10 +534,14 @@ def has_indexable_cards(mem_dir: Path) -> bool:
 
 
 def save_atom_index_json(mem_dir: Path, data: Dict[str, Any]) -> None:
-    """私人列先落檔：後面共用索引換檔失敗時舊列還在，不會有一筆兩邊都找不到。"""
+    """私人列先落檔：後面共用索引換檔失敗時舊列還在，不會有一筆兩邊都找不到。
+    不推根層的機器（shared_index_frozen）不寫共用索引，改走 _save_frozen；推根層的根層寫完共用索引刪本機索引。"""
     shared, personal = _split_personal(mem_dir, data)
     p = mem_dir / ATOM_INDEX_JSON
     with index_lock(mem_dir):
+        if shared_index_frozen(mem_dir):
+            _save_frozen(mem_dir, shared, personal)
+            return
         if personal is not None:
             _save_personal_rows(mem_dir, personal)
         born = not p.exists()
@@ -416,6 +549,8 @@ def save_atom_index_json(mem_dir: Path, data: Dict[str, Any]) -> None:
         _write_text_lf(
             p, json.dumps(shared, ensure_ascii=False, indent=2, sort_keys=False)
         )
+        if personal is not None:   # 根層：本機索引的列這次已寫進共用索引
+            _drop_machine_index(mem_dir)
     if born:
         _on_index_born(mem_dir)
 
@@ -608,7 +743,9 @@ def _norm_index_path(p: object) -> str:
 def delete_atom(mem_dir: Path, name: str, path: Optional[str] = None) -> bool:
     """刪索引條目。path=None → 刪所有同名條目（搬移／重建索引等 caller 自己已確認唯一）；
     給 path → 只刪 name 與 path 都相符的條目：shared/dup.md 與 personal/u/dup.md 同名共存時，
-    退役其中一顆不能把另一顆的索引條目一起抹掉。索引檔在卻讀不到 → 同 upsert_atom 丟 OSError、什麼都不寫。"""
+    退役其中一顆不能把另一顆的索引條目一起抹掉。索引檔在卻讀不到 → 同 upsert_atom 丟 OSError、什麼都不寫。
+    不推根層的機器（shared_index_frozen）上，刪的是共用索引裡的列不會生效：共用索引不改寫，那一列 load 時照樣在；
+    回傳仍是 True（記憶體裡刪到了）。本機索引、私人索引的列照常刪得掉。"""
     want = _norm_index_path(path) if path is not None else None
 
     def _hit(a: Dict[str, Any]) -> bool:
@@ -632,7 +769,11 @@ def save_index_with_mirror(mem_dir: Path, data: Dict[str, Any]) -> None:
 
     順序 JSON 先、md 後：中途失敗時磁碟上要嘛全舊、要嘛「JSON 新、鏡像舊」，鏡像不會跑在真相前面；
     鏡像每次都由整份 data 重生，下一次任何索引寫入（或 sync-atom-index --add-from-frontmatter 重跑）就補回。
-    不回頭重讀 JSON 產生鏡像：重讀撞上別的行程搶檔會讀成空索引，生出一份空鏡像。"""
+    不回頭重讀 JSON 產生鏡像：重讀撞上別的行程搶檔會讀成空索引，生出一份空鏡像。
+    不推根層的機器（shared_index_frozen）不寫鏡像：只照 save_atom_index_json 寫本機索引。"""
+    if shared_index_frozen(mem_dir):
+        save_atom_index_json(mem_dir, data)
+        return
     md_text = render_atom_index_md(_split_personal(mem_dir, data)[0])
     with index_lock(mem_dir):   # JSON 與鏡像同一把鎖：別的行程不會在兩次換檔之間插進另一版
         save_atom_index_json(mem_dir, data)
@@ -645,7 +786,10 @@ def save_index_with_mirror(mem_dir: Path, data: Dict[str, Any]) -> None:
 
 
 def atom_index_md_stale(mem_dir: Path, data: Dict[str, Any]) -> bool:
-    """md 鏡像跟 data 不一致（缺檔、上次換到一半）→ True。讀不到也當不一致，交給重寫。"""
+    """md 鏡像跟 data 不一致（缺檔、上次換到一半）→ True。讀不到也當不一致，交給重寫。
+    不推根層的機器回 False：這台不寫鏡像，報不一致只會讓開場與同步工具一直想重生它。"""
+    if shared_index_frozen(mem_dir):
+        return False
     md = mem_dir / ATOM_INDEX_MD
     try:
         cur = retry_busy(lambda: md.read_text(encoding="utf-8"))
@@ -655,7 +799,9 @@ def atom_index_md_stale(mem_dir: Path, data: Dict[str, Any]) -> bool:
 
 
 def regenerate_atom_index_md(mem_dir: Path) -> None:
-    """Regenerate _ATOM_INDEX.md from JSON (human-readable mirror, deprecated)."""
+    """Regenerate _ATOM_INDEX.md from JSON (human-readable mirror, deprecated). 不推根層的機器不寫（shared_index_frozen）。"""
+    if shared_index_frozen(mem_dir):
+        return
     with index_lock(mem_dir):
         shared = _split_personal(mem_dir, load_atom_index_json(mem_dir))[0]
         _write_text_lf(mem_dir / ATOM_INDEX_MD, render_atom_index_md(shared))
@@ -740,7 +886,10 @@ def migrate_md_to_json(mem_dir: Path, *, overwrite: bool = False) -> Dict[str, A
         return load_atom_index_json(mem_dir)
     md_path = mem_dir / ATOM_INDEX_MD
     atoms = parse_legacy_atom_index_md(md_path)
-    data = {"version": SCHEMA_VERSION, "atoms": atoms + load_personal_rows(mem_dir)}   # 鏡像不列私人卡，照舊帶著
+    names = {a["name"] for a in atoms}
+    machine = [a for a in load_machine_rows(mem_dir) if isinstance(a, dict) and a.get("name") not in names]
+    # 鏡像不列私人卡與本機列，照舊帶著（推根層的機器寫完會刪本機索引，沒帶就丟了）
+    data = {"version": SCHEMA_VERSION, "atoms": atoms + machine + load_personal_rows(mem_dir)}
     save_atom_index_json(mem_dir, data)
     return data
 

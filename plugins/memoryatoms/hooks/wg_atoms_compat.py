@@ -14,10 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))   # 程式�
 
 
 try:
-    from atom_index_json import (load_atom_index_json, load_personal_rows, to_atom_entries, ATOM_INDEX_JSON,
+    from atom_index_json import (load_atom_index_json, load_machine_rows, load_personal_rows, to_atom_entries, ATOM_INDEX_JSON,
                                  delete_atom as index_delete_atom)
 except ImportError:
     load_atom_index_json = None
+    load_machine_rows = None
     load_personal_rows = None
     to_atom_entries = None
     index_delete_atom = None

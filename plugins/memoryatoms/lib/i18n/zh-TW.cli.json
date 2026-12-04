@@ -1127,6 +1127,7 @@
  "cli.sync_atom_index.rebuild": "整份索引從磁碟重生（衍生檔，可隨時重建；不動任何 .md）",
  "cli.sync_doc_counts.check": "drift 偵測，任一 drift → exit 1",
  "cli.sync_doc_counts.index_missing": "[sync_doc_counts] 找不到 {path}（資料根沒有卡片索引，無從計數；先建索引或用 --root 指到有 memory/_atom_index.json 的資料根）：{error}",
+ "cli.sync_doc_counts.not_publisher": "[sync_doc_counts] 這台不推根層：{root} 的計數文件是上游的檔，不改寫也不比對",
  "cli.sync_doc_counts.write": "就地修正標記內容",
  "cli.sync_memory_index.hierarchical": "強制範疇表渲染（預設讀 config taxonomy.gate_enabled）",
  "cli.sync_memory_index.language_drift": "[sync-memory-index] 語言視圖 drift: {path}",
@@ -1135,5 +1136,6 @@
  "cli.sync_memory_index.mojibake": "⚠ 疑似亂碼名稱: {name}",
  "cli.sync_memory_index.no_cards": "[sync-memory-index] {dir} 還沒有卡片：索引是空的本來就對，沒有東西要同步",
  "cli.sync_memory_index.no_eol": "專案模式 --write 後不做記憶樹 LF 自動化（config eol.auto_normalize_project 亦可關）",
+ "cli.sync_memory_index.not_publisher": "[sync-memory-index] 這台不推根層：{dir} 的目錄、各層導覽頁與計數是上游的檔，不改寫也不比對",
  "cli.sync_memory_index.refuse_flat": "[sync-memory-index] refuse to write: {count} flat atom(s) under memory/ (move them into memory/<範疇>/ first)"
 }

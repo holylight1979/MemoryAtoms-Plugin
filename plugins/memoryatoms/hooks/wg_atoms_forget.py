@@ -20,7 +20,7 @@ from wg_core import (
 from pathlib import Path
 from wg_platform import no_window_flags
 import i18n   # lib/：給人看的提示走語言表
-from wg_atoms_compat import ATOM_INDEX_JSON, core_protected_source, index_delete_atom, load_personal_rows
+from wg_atoms_compat import ATOM_INDEX_JSON, core_protected_source, index_delete_atom, load_machine_rows, load_personal_rows
 
 
 def _trigger_sync_memory_index(memory_dir: Optional[Path] = None) -> Optional[str]:
@@ -110,7 +110,11 @@ def _forget_load_index_strict(mem_dir: Path) -> Tuple[Optional[List[Dict[str, An
         return None, f"index unreadable: {type(e).__name__}: {e}"
     if not isinstance(data, dict) or not isinstance(data.get("atoms"), list):
         return None, "index unreadable: malformed structure (expected {atoms: [...]})"
-    atoms = data["atoms"] + (load_personal_rows(mem_dir) if load_personal_rows else [])   # 私人卡的條目也要刪得到
+    shared_names = {a.get("name") for a in data["atoms"] if isinstance(a, dict)}
+    # 不推根層的複本自己寫的卡登記在本機索引（同名以共用索引為準，同 load_atom_index_json）、私人卡在私人索引：條目都要刪得到
+    machine = [a for a in (load_machine_rows(mem_dir) if load_machine_rows else [])
+               if not (isinstance(a, dict) and a.get("name") in shared_names)]
+    atoms = data["atoms"] + machine + (load_personal_rows(mem_dir) if load_personal_rows else [])
     for i, a in enumerate(atoms):
         if not isinstance(a, dict):
             return None, f"index unreadable: entry #{i} malformed (expected dict, got {type(a).__name__})"

@@ -1,7 +1,7 @@
 {
   "_doc": "版本標識檔。guardian＝Workflow Guardian（hooks + MCP server）版本，Dashboard 標題與 MCP serverInfo 顯示；atom_memory＝原子記憶系統版本；release_date＝此版本正式發布日；release_theme＝此版本主題一句話。程式讀者：tools/workflow-guardian-mcp/lib/paths.js（只取 guardian / atom_memory）與 tools/install.py --verify（確認本檔可讀）；文件讀者 TECH.md。",
-  "guardian": "6.10.0",
+  "guardian": "6.9.2",
   "atom_memory": "6.1",
-  "release_date": "2026-12-03",
-  "release_theme": "The local realm is retired (cards have two homes: memory/<category>/ and personal); upgrade resolves memory-card and count-doc conflicts by taking upstream; root core cards can be superseded and, with explicit confirmation, retired; every automatic card write passes one gate (no project memory layer means no card, no fallback to the root layer; machine-made triggers are screened)."
+  "release_date": "2026-12-04",
+  "release_theme": "A clone whose root layer does not sync no longer rewrites the root layer's version-controlled index and count files when it writes cards, so upgrades are no longer blocked; cards written there go to a local index. A new install syncs only the org layer, and an older install's sync-off setting is switched to that once. Version numbers are chosen by the user: a version gate denies any number the user did not type."
 }
