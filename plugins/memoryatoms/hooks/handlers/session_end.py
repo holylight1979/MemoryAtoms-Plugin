@@ -8,9 +8,11 @@ review marker / vector reindex / vcs-sync worker spawn（記憶庫上版控）/ 
 full 模式先排 job/extract_hint）。有記憶伺服器（RemoteServer）時本機晉升掃描不判晉升、不折票（伺服器是唯一晉升者），其餘照跑。
 """
 
+import copy
 import json
 import sys
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from wg_core import (
     CLAUDE_DIR, CODE_DIR, WORKFLOW_DIR,
@@ -106,15 +108,49 @@ def _extract_hint_msgs(state: Dict[str, Any], transcript_path: Any = None) -> Li
     return msgs
 
 
+def _hint_policy_fields(proxy: Any, state: Dict[str, Any], session_id: str, transcript_path: Any) -> Dict[str, Any]:
+    """受管職能（萃取策略）才有的 extract_hint 選填欄；不受管 → {}。
+    evidence：這場動過的證據檔 {stage, path}（lib/extract_evidence.session_evidence，本機萃取同一支），沒命中不放；
+    staging_topics：本人既有發想主題檔名（lib/extract_staging.list_topics，新→舊最多 20 個），伺服器拿去讓 L2 沿用同名主題，沒有不放。
+    view＝lib/extract_policy 的 load_policy（組織層根＝proxy 接的組織層、專案層＝這場專案的記憶目錄）＋effective_for，
+    職能同 hello（proxy._roles）；主題檔所在層＝伺服器回暫存工作時客端寫的那層（proxy._layer_dir(proxy.who())）。
+    出錯 stderr 一行回 {}。"""
+    fields: Dict[str, Any] = {}
+    try:
+        from wg_core import find_project_root
+        from lib.extract_evidence import session_evidence
+        from lib.extract_policy import effective_for, load_policy
+        from lib.extract_staging import list_topics
+        root = Path(find_project_root(str(proxy.cwd)))
+        view = effective_for(load_policy(proxy.identity.org_root, root / ".claude" / "memory"), proxy._roles(session_id))
+        if view is None:
+            return {}
+        stage, rel = session_evidence(view, Path(transcript_path) if transcript_path else None, state, root)
+        if stage and rel:
+            fields["evidence"] = {"stage": stage, "path": rel}
+        memory_dir = proxy._layer_dir(proxy.who())
+        topics = list_topics(memory_dir, proxy.identity.user, view.staging_dir) if memory_dir else []
+        if topics:
+            fields["staging_topics"] = topics
+    except Exception as e:  # noqa: BLE001 — 算不出來只少這幾欄，伺服器照 L2 判階段、自取主題名
+        print(f"[memory-server] extract policy fields not attached: {type(e).__name__}: {e}", file=sys.stderr)
+        return {}
+    return fields
+
+
 def extract_hint_envelopes(proxy: Any, state: Dict[str, Any], session_id: str, transcript_path: Any,
                            config: Dict[str, Any]) -> List[Dict[str, Any]]:
     """記憶伺服器 full 模式要排的 job/extract_hint 信封（一回合一筆）；別的模式、沒開決策萃取 → 空清單。
     事件 id 固定 extract_hint-<session>-<回合>：同場同回合重送（resume 再收尾、下一場開場補送沒收尾的這場）伺服器照 id 去重。
+    受管職能時每筆都帶這場的證據 evidence 與本人既有發想主題 staging_topics（_hint_policy_fields；一場算一次），不受管不帶。
     SessionEnd 與 hooks/memory-server-worker.py（補送上一場）共用這支。"""
     if proxy.mode() != "full" or not (config.get("userExtraction") or {}).get("enabled", False):
         return []
+    msgs = _extract_hint_msgs(state, transcript_path)
+    extra = _hint_policy_fields(proxy, state, session_id, transcript_path) if msgs else {}
     envs = []
-    for msg in _extract_hint_msgs(state, transcript_path):
+    for msg in msgs:
+        msg.update(copy.deepcopy(extra))   # 每筆各自一份
         env = proxy.event("job", "extract_hint", msg)
         env["id"] = f"extract_hint-{session_id}-{msg['turn']}"
         envs.append(env)

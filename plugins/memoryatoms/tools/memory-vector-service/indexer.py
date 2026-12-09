@@ -16,7 +16,7 @@ import json
 import re
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,6 +59,11 @@ META_RE = re.compile(r"^-\s+(\w[\w-]*):\s*(.+)$")
 
 
 # ─── Atom Discovery ─────────────────────────────────────────────────────────
+
+
+def _log(*args: Any, **kwargs: Any) -> None:
+    """[indexer] 行的出口：開頭加 ISO 本地時間（含時區偏移，秒）。"""
+    print(datetime.now().astimezone().isoformat(timespec="seconds"), *args, **kwargs)
 
 
 def discover_layers(
@@ -175,7 +180,7 @@ def repo_layers(entry: Dict[str, Any]) -> List[Tuple[str, Path, str]]:
     if kind == "project" and entry.get("hash"):
         return [(label, path, REPO_SCAN if scan == "recursive" else scan)
                 for label, path, scan in discover_v4_sublayers(str(entry["hash"]), mem)]
-    print(f"[indexer] additional_atom_dirs {entry.get('name')!r}: kind {kind!r} without a usable layer "
+    _log(f"[indexer] additional_atom_dirs {entry.get('name')!r}: kind {kind!r} without a usable layer "
           f"(kinds {REPO_KINDS}; project needs hash), not indexed", file=sys.stderr)
     return []
 
@@ -591,7 +596,7 @@ def create_embedder(config: Dict[str, Any]) -> Any:
         if emb.is_available():
             return emb
         # Fallback
-        print("[indexer] Ollama unavailable, checking fallback...", file=sys.stderr)
+        _log("[indexer] Ollama unavailable, checking fallback...", file=sys.stderr)
 
     # Respect fallback_backend: "none" — do NOT try sentence-transformers
     from config import DEFAULTS   # 缺鍵時的預設只認 config.py 那一份（load_config 合併用的同一張表）
@@ -647,6 +652,9 @@ TABLE_NAME = "atom_chunks"
 # 寫完索引後版本數過門檻就壓縮；保留最近一小時的版本，別的程序手上還開著的舊快照不會被清掉。
 COMPACT_MIN_VERSIONS = 50
 COMPACT_KEEP = timedelta(hours=1)
+# 每輪增量索引加一個小資料塊（fragment）與一個增量向量索引；不合併的話查一次要開上百個索引檔（實測 176 塊時撞到開檔上限）。
+# 小資料塊超過這個數就合併：每塊各帶自己的增量索引時 optimize 合不起來，要先重建向量索引成一份再 optimize。
+COMPACT_MIN_SMALL_FRAGMENTS = 20
 
 
 def _get_db():
@@ -689,11 +697,11 @@ def build_index(
     )
 
     if verbose:
-        print(f"[indexer] Found {len(layers)} layers, {len(atoms)} atom files")
+        _log(f"[indexer] Found {len(layers)} layers, {len(atoms)} atom files")
 
     embedder = create_embedder(config)
     if verbose:
-        print(f"[indexer] Using embedder: {embedder.__class__.__name__}")
+        _log(f"[indexer] Using embedder: {embedder.__class__.__name__}")
 
     db = _get_db()
 
@@ -757,7 +765,7 @@ def build_index(
     if records:
         texts = [_embed_input(r) for r in records]
         if verbose:
-            print(f"[indexer] Embedding {len(texts)} chunks...")
+            _log(f"[indexer] Embedding {len(texts)} chunks...")
         import numpy as np
         batch_size = 16
         # 每段向量一到手就存成 float32 陣列（表裡本來就存 float32）：存成 Python float 串列時一個數字佔 32 位元組，
@@ -773,12 +781,12 @@ def build_index(
                 except Exception as e:
                     if attempt < 2:
                         if verbose:
-                            print(f"[indexer] Batch {i//batch_size} retry {attempt+1}: {e}")
+                            _log(f"[indexer] Batch {i//batch_size} retry {attempt+1}: {e}")
                         time.sleep(2)
                     else:
                         raise RuntimeError(f"Embedding batch {i//batch_size} failed after 3 retries: {e}")
             if verbose and (i // batch_size) % 20 == 0:
-                print(f"[indexer] Progress: {min(i + batch_size, len(texts))}/{len(texts)}")
+                _log(f"[indexer] Progress: {min(i + batch_size, len(texts))}/{len(texts)}")
 
         for i, rec in enumerate(records):
             rec["vector"] = all_vecs[i]
@@ -802,7 +810,7 @@ def build_index(
             stale_stats = _delete_stale_keys(table, current_keys, verbose=verbose)
         except Exception as e:
             # fail-open 但浮訊號（可觀測性鐵律：降級不阻斷但要告知）
-            print(f"[indexer] incremental stale cleanup skipped: {e}", file=sys.stderr)
+            _log(f"[indexer] incremental stale cleanup skipped: {e}", file=sys.stderr)
 
     compaction = _compact_db_table(db)
 
@@ -823,7 +831,7 @@ def build_index(
         stats["compaction"] = compaction
 
     if verbose:
-        print(f"[indexer] Done: {total_chunks} chunks from {len(atoms) - skipped} atoms in {elapsed:.1f}s")
+        _log(f"[indexer] Done: {total_chunks} chunks from {len(atoms) - skipped} atoms in {elapsed:.1f}s")
 
     return stats
 
@@ -841,26 +849,63 @@ def _write_records(db, records: List[Dict[str, Any]], incremental: bool) -> None
             _delete_atom_rows(table, layer_val, atom_val)
         table.add(records)
     except Exception as e:
-        print(f"[indexer] incremental write failed ({type(e).__name__}: {e}); table kept, no overwrite",
+        _log(f"[indexer] incremental write failed ({type(e).__name__}: {e}); table kept, no overwrite",
               file=sys.stderr)
         raise
 
 
+def _table_shape(table) -> Optional[Dict[str, int]]:
+    """表的資料塊與索引數 {"fragments", "small_fragments", "indices"}；這版 LanceDB 沒有 table.stats() 回 None。"""
+    stats_fn = getattr(table, "stats", None)
+    if stats_fn is None:
+        return None
+    s = stats_fn()
+    frag = s.get("fragment_stats") or {}
+    if "num_small_fragments" not in frag:
+        return None
+    return {"fragments": frag.get("num_fragments", 0), "small_fragments": frag["num_small_fragments"],
+            "indices": s.get("num_indices", 0)}
+
+
 def _compact_if_needed(table, min_versions: int = COMPACT_MIN_VERSIONS,
-                       keep: timedelta = COMPACT_KEEP) -> Dict[str, Any]:
-    """版本數 ≥ min_versions 才壓縮資料檔並清掉比 keep 舊的版本。
+                       keep: timedelta = COMPACT_KEEP,
+                       min_small_fragments: int = COMPACT_MIN_SMALL_FRAGMENTS) -> Dict[str, Any]:
+    """小資料塊數 > min_small_fragments、或版本數 ≥ min_versions 就合併資料檔並清掉比 keep 舊的版本。
+    向量索引若已裂成多份增量，先照原種類與距離重建成一份（不然各塊各有索引，optimize 合不起來）。
+    拿不到資料塊統計（舊版 LanceDB）只看版本數，stderr 記一行。合併前後的資料塊數與索引數記 stderr 一行（索引日誌）。
     不刪「沒被任何版本引用、又還新」的檔（delete_unverified 維持 False）：那可能是別的程序寫到一半的。
     失敗 stderr 一行、回 error，不往外丟（建索引本身已完成，壓縮只是收尾）。"""
     try:
         before = len(table.list_versions())
-        if before < min_versions:
-            return {"skipped": True, "versions": before}
+        shape = _table_shape(table)
+        if shape is None:
+            _log("[indexer] table.stats() has no fragment stats; compaction decided by version count only",
+                  file=sys.stderr)
+        small = shape["small_fragments"] if shape else None
+        if before < min_versions and (small is None or small <= min_small_fragments):
+            return {"skipped": True, "versions": before, "small_fragments": small}
         t0 = time.time()
+        rebuilt = False
+        if small is not None and small > min_small_fragments:
+            current = _vector_index(table)
+            ix = table.index_stats(current.name) if current is not None else None
+            if ix is not None and (ix.num_indices or 0) > 1:
+                table.create_index(metric=ix.distance_type, index_type=ix.index_type,
+                                   vector_column_name="vector", replace=True)
+                rebuilt = True
         table.optimize(cleanup_older_than=keep, delete_unverified=False)
-        return {"skipped": False, "versions_before": before, "versions_after": len(table.list_versions()),
-                "seconds": round(time.time() - t0, 2)}
+        after = _table_shape(table)
+        result = {"skipped": False, "versions_before": before, "versions_after": len(table.list_versions()),
+                  "index_rebuilt": rebuilt, "seconds": round(time.time() - t0, 2)}
+        if shape and after:
+            result["shape_before"], result["shape_after"] = shape, after
+            _log(f"[indexer] compacted: fragments {shape['fragments']}->{after['fragments']}"
+                  f" (small {shape['small_fragments']}->{after['small_fragments']}),"
+                  f" indices {shape['indices']}->{after['indices']}, versions {before}->{result['versions_after']},"
+                  f" index rebuilt={rebuilt}, {result['seconds']}s", file=sys.stderr)
+        return result
     except Exception as e:
-        print(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        _log(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
         return {"error": f"{type(e).__name__}: {e}"}
 
 
@@ -871,7 +916,7 @@ def _compact_db_table(db) -> Optional[Dict[str, Any]]:
             return None
         table = db.open_table(TABLE_NAME)
     except Exception as e:
-        print(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        _log(f"[indexer] compaction skipped: {type(e).__name__}: {e}", file=sys.stderr)
         return {"error": f"{type(e).__name__}: {e}"}
     return _compact_if_needed(table)
 
@@ -893,7 +938,7 @@ def ensure_ann_index(kind: Optional[str]) -> Optional[Dict[str, Any]]:
     if not kind:
         return None
     if kind not in ANN_INDEX_KINDS:
-        print(f"[indexer] ann_index {kind!r} not supported (only {', '.join(ANN_INDEX_KINDS)}); searching without an index",
+        _log(f"[indexer] ann_index {kind!r} not supported (only {', '.join(ANN_INDEX_KINDS)}); searching without an index",
               file=sys.stderr)
         return {"error": f"unsupported kind {kind}"}
     try:
@@ -913,7 +958,7 @@ def ensure_ann_index(kind: Optional[str]) -> Optional[Dict[str, Any]]:
         table.create_index(metric="cosine", index_type=kind, vector_column_name="vector", replace=True)
         return {"kind": kind, "built": True, "seconds": round(time.time() - t0, 2)}
     except Exception as e:  # noqa: BLE001  建不起來不擋索引本身：查詢照暴力比
-        print(f"[indexer] ann index {kind} not built ({type(e).__name__}: {e}); searches fall back to brute force",
+        _log(f"[indexer] ann index {kind} not built ({type(e).__name__}: {e}); searches fall back to brute force",
               file=sys.stderr)
         return {"error": f"{type(e).__name__}: {e}"}
 

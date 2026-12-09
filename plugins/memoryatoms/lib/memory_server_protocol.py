@@ -15,7 +15,8 @@
     只有它做的工作型（AGENT_JOBS，收件條件一律帶 who.agent＝它的名字）、它回報的事件型、hello 的專屬欄（只准跟
     agent＝它一起帶）都由宿主自己的模組在 import 時登記；伺服器與該代理都要 import 那個模組。
     hello 選填 agent（代理帶自己的名字，session 不帶）、health_numbers（宣告 personal 的工作區那場的
-    記憶健檢數字；只有 session 帶；每列要嘛數字齊、要嘛只有 project／measured_at／error）。
+    記憶健檢數字；只有 session 帶；每列要嘛數字齊、要嘛只有 project／measured_at／error）、roles（這個人的職能清單）。
+    validate 對 msg 裡沒列的欄照收：新客端帶新選填欄打到舊伺服器、舊客端不帶打到新伺服器都不會被退。
     hook 客端（agent 為空）收到收件條件帶了別的 agent 的工作一律當「不是給我的」略過、不告警（lib/server_proxy.apply）。
   - 嵌入模型指紋 fingerprint／split_fingerprint／fingerprint_differs：格式 <模型名>@<digest 前 12 碼>，客端組、伺服器拆與比。
   純模組：不碰 HTTP、不碰檔案、不 import hooks。錯誤訊息用英文短句（之後進語言表）。
@@ -129,6 +130,7 @@ JOB_MERGE_PROPOSAL = ("job", "merge_proposal")
 JOB_PROBE = ("job", "probe")
 JOB_SURVEY = ("job", "survey")
 JOB_STATS_EXPORT = ("job", "stats_export")
+JOB_CANDIDATE_STAGING = ("job", "candidate_staging")
 
 # 管理者從伺服器發的工作（POST /admin/probe、/admin/survey、/admin/stats-export）：不分 mode 都派、都套（不改卡、不靠大模型）。
 # register_agent(admin=True) 會把代理的工作併進來（重新綁定這個名字：讀它一律寫 protocol.ADMIN_JOBS，不要 from-import 留舊值）
@@ -190,6 +192,9 @@ HEALTH_ROW_NUMBERS: Dict[str, Any] = {
     "raw_ratio": FRACTION,    # [臨] 卡佔全部卡的比例
 }
 
+# job/extract_hint 的 evidence：萃取策略的階段證據（lib/extract_policy 的 evidence_stage 結果）
+EXTRACT_EVIDENCE: Dict[str, Any] = {"stage": ("planned", "confirmed"), "path": NAME}
+
 # 選填的 msg 欄位：有寫才驗型別，沒寫照收
 MSG_OPTIONAL: Dict[Tuple[str, str], Dict[str, Any]] = {
     CONTROL_RED: {"red_id": NAME},   # 伺服器端固定 id，客端去重用；沒帶就用 level+text
@@ -223,10 +228,15 @@ MSG_OPTIONAL: Dict[Tuple[str, str], Dict[str, Any]] = {
         "name": LABEL,                       # 那場在本機 Claude Code 的名字（--name 起的軌名，沒取的是系統配的名字）；
                                              # 名字會換（VS Code 重載），每批照當下的送；取不到就不帶，伺服器留著上次的
         "agent": AGENTS,                     # 登記過的代理帶自己的名字；session 不帶（回信 who.agent 照它分）
+        "roles": [NAME],                     # 這個人的職能（同候選池的 user_identity.roles，排序去重）；查不到職能就不帶。
+                                             # 伺服器記進 session 與機器表，產候選卡時照萃取策略收窄落層
         "health_numbers": [HEALTH_ROW_REQUIRED],   # 宣告 personal 的工作區那場的健檢數字；代理不帶（每列的兩種形狀見 HEALTH_ROW_*）
         # 代理的專屬欄由 register_agent(hello_fields=...) 加在這裡
     },
-    JOB_EXTRACT_HINT: {"assistant_prev": SNIPPET},   # 那回合之前助手最後一則文字（去程式碼圍欄，前 SNIPPET_MAX 字）
+    # assistant_prev：那回合之前助手最後一則文字（去程式碼圍欄，前 SNIPPET_MAX 字）；
+    # evidence：受管職能（萃取策略）那場動過的證據檔，客端算好；stage 是 planned／confirmed，path 相對專案根。沒有就不帶
+    # staging_topics：受管職能本人既有的發想主題檔名（新→舊，客端最多帶 20 個），伺服器餵進 L2 讓同一串發想沿用同名；沒有就不帶
+    JOB_EXTRACT_HINT: {"assistant_prev": SNIPPET, "evidence": EXTRACT_EVIDENCE, "staging_topics": [NAME]},
     CONTROL_ACK: {"duplicates": COUNT},      # 這批重複 id 略過幾筆（含在 accepted 裡）
     CONTROL_SURVEY_ANSWER: {"question": TEXT},   # 問的是哪一題（原文照帶，工作刪了之後伺服器仍看得懂這筆）
     # render_lines：問之前要 AI 在回覆裡原樣印出的幾行（測介面看不看得到）；expires_at：過了就不再問
@@ -258,6 +268,9 @@ REPLIES: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {
     JOB_SURVEY: {"survey_id": NAME, "question": NAME, "options": [NAME]},
     # 上傳本機歷史統計：客端用 export_stats 同一套掃描組 ExportBundle、排成 control/stats_bundle 送回；不問人、不改卡
     JOB_STATS_EXPORT: {},
+    # 發想階段的候選（萃取策略判 ideation、落點 staging）：不寫卡，客端追加一行到本人暫存主題檔
+    # <那一層記憶目錄>/personal/<user>/<staging_dir>/<topic 檔名>.md；只給 user 本人套。收件條件同 candidate_atom
+    JOB_CANDIDATE_STAGING: {"user": NAME, "staging_dir": NAME, "topic": TEXT, "statement": TEXT, "src": NAME},
     # 代理的工作由 register_agent(jobs=...) 加在這裡（AGENT_JOBS 記誰做）
 }
 
@@ -291,6 +304,7 @@ DISPATCH: Dict[Tuple[str, str], str] = {
     JOB_PROBE: "handle_job_probe",
     JOB_SURVEY: "handle_job_survey",
     JOB_STATS_EXPORT: "handle_job_stats_export",
+    JOB_CANDIDATE_STAGING: "handle_job_candidate_staging",
 }
 
 
@@ -627,12 +641,14 @@ _EXAMPLE_MSG: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {
         "version": "6.7.4", "edition": "productivity", "vector_model_fingerprint": "bge-m3@0a1b2c3d4e5f",
         "applied_job_ids": ["ex-job-7", "ex-job-8"], "has_org": True, "failed_job_ids": ["ex-job-6"],
         "session_id": "0b7c9e2a-5d41-4f6e-9a3b-1c2d3e4f5a6b", "started_at": _EXAMPLE_TS, "ended": False,
-        "name": "session-1", "app_commit": "f8da9be", "app_branch": "main",
+        "name": "session-1", "app_commit": "f8da9be", "app_branch": "main", "roles": ["planner"],
     },
     CONTROL_PROMOTE_REQUEST: {"atom_key": _EXAMPLE_PROJECT_CARD, "to": "[固]"},
     CONTROL_DEGRADED: {"feature": "event_queue", "reason": "queue over 5000, oldest dropped", "state": "on"},
     JOB_EXTRACT_HINT: {"turn": 14, "sentences": ["背包上限改成 40 格，之後不再調"],
-                       "assistant_prev": "背包目前上限 30 格，要調整嗎？"},
+                       "assistant_prev": "背包目前上限 30 格，要調整嗎？",
+                       "evidence": {"stage": "planned", "path": "docs/plan/inventory.md"},
+                       "staging_topics": ["inventory-redesign", "daily-reset-time"]},
     CONTROL_PROBE_RESULT: {"job_id": "job-0a1b2c3d4e5f",
                            "results": {"platform": {"system": "Windows", "release": "11", "python": "3.12.4"}}},
     CONTROL_SURVEY_ANSWER: {"job_id": "job-0a1b2c3d4e5f", "survey_id": "sv-ui-check", "answer": "看得到",
@@ -661,6 +677,8 @@ _EXAMPLE_MSG: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {
     JOB_SURVEY: {"survey_id": "sv-ui-check", "question": "上面那兩行你看得到嗎？", "options": ["看得到", "看不到"],
                  "render_lines": ["┌ 測試框 ┐", "└ 第二行 ┘"], "expires_at": "2026-11-27T08:00:00+00:00"},
     JOB_STATS_EXPORT: {"expires_at": "2026-11-27T08:00:00+00:00"},
+    JOB_CANDIDATE_STAGING: {"user": "alice", "staging_dir": "_staging", "topic": "背包改版發想",
+                            "statement": "背包也許可以分兩頁", "src": "turn-14"},
 }
 
 # 等級變更只寄該卡的專案；併卡提案寄在那個專案工作的任一 session
@@ -671,6 +689,8 @@ _EXAMPLE_WHO_OVERRIDE: Dict[Tuple[str, str], Dict[str, Any]] = {
     JOB_PROBE: {"user": ANY_USER, "scope": "project", "project": "demo-game"},
     JOB_SURVEY: {"user": "alice", "scope": "personal"},
     JOB_STATS_EXPORT: {"user": "alice", "scope": "global", "machine_id": "m-3f9a2c"},   # 一台一筆（machine_who）
+    # 暫存候選同 candidate_atom：寄原事件的人與專案
+    JOB_CANDIDATE_STAGING: {"user": "alice", "scope": "project", "project": "demo-game", "project_hash": "5f0c2a91"},
 }
 
 

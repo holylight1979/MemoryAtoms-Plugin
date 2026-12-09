@@ -254,6 +254,43 @@ CLIENT_GONE = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)   
 EMBED_TIMEOUT_MAX_S = 15.0   # POST /search 的 embed_timeout_s 上限（記憶伺服器萃取查重的期限 14 秒）
 
 
+SEARCH_ERROR_TEXT_MAX = 120
+SEARCH_ERROR_REPEAT_S = 3600
+_search_error_lock = threading.Lock()
+_last_search_error = {"text": None, "at": 0.0, "suppressed": 0}
+
+
+def _search_error_text(e: BaseException, query: str) -> str:
+    """查詢失敗要記的那段字。儲存層錯誤（OSError、LanceDB 的錯，訊息是檔案路徑與 IO 原因）記型別＋訊息前 SEARCH_ERROR_TEXT_MAX 字，
+    查詢句換成 <query>；其他例外的訊息可能帶查詢句或卡內文，只記型別。"""
+    msg = str(e)
+    if not (isinstance(e, OSError) or "lance" in msg.lower()):
+        return type(e).__name__
+    if query.strip():
+        msg = msg.replace(query, "<query>")
+    return f"{type(e).__name__}: {msg[:SEARCH_ERROR_TEXT_MAX]}"
+
+
+def _log_search_failure(e: BaseException, query: str) -> None:
+    """POST /search 失敗記 stderr 一行；跟上一行同一段字、又在 SEARCH_ERROR_REPEAT_S 秒內就不重印（呼叫端每幾十秒打一次，
+    同一個錯不洗版），只累計次數，下次印的那行帶上這段期間略過幾次。"""
+    text = _search_error_text(e, query)
+    now = time.time()
+    with _search_error_lock:
+        last = _last_search_error
+        if text == last["text"] and now - last["at"] < SEARCH_ERROR_REPEAT_S:
+            last["suppressed"] += 1
+            return
+        extra = f" ({last['suppressed']} more failures not logged since the previous line)" if last["suppressed"] else ""
+        last.update(text=text, at=now, suppressed=0)
+    print(f"{_iso_now()} [service] POST /search failed: {text}{extra}", file=sys.stderr, flush=True)
+
+
+def _iso_now() -> str:
+    """log 行開頭的 ISO 本地時間（含時區偏移，秒）。"""
+    return time.strftime("%Y-%m-%dT%H:%M:%S") + time.strftime("%z")[:3] + ":" + time.strftime("%z")[3:]
+
+
 class VectorServiceHandler(BaseHTTPRequestHandler):
     """HTTP request handler for Memory Vector Service."""
 
@@ -282,7 +319,7 @@ class VectorServiceHandler(BaseHTTPRequestHandler):
             msg = format % sanitized_args
         except Exception:
             msg = format  # fail-open: even formatting failure must not crash
-        print(f"[service] {self.client_address[0]} - {msg}", file=sys.stderr)
+        print(f"{_iso_now()} [service] {self.client_address[0]} - {msg}", file=sys.stderr)
 
     def handle_one_request(self):
         """呼叫端先斷線（回應寫到一半）：沒有人收得到回覆，不印 traceback、不再試回 500，只記一行（不帶查詢字串）。"""
@@ -290,7 +327,7 @@ class VectorServiceHandler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except CLIENT_GONE as e:
             path = urlparse(getattr(self, "path", "") or "").path
-            print(f"[service] client gone before the reply was sent ({type(e).__name__}): {path}", file=sys.stderr)
+            print(f"{_iso_now()} [service] client gone before the reply was sent ({type(e).__name__}): {path}", file=sys.stderr)
         finally:
             release_freed_memory()
 
@@ -542,7 +579,7 @@ class VectorServiceHandler(BaseHTTPRequestHandler):
         （查詢句走 body，不進網址與日誌）。只在 layers 內搜：layers 是空清單、或沒有一個合法層名 → 回 []，不退成全庫搜。
         embed_timeout_s：這次算查詢句向量的逾時（記憶伺服器照它自己的期限給，查重的長段落要比每句搜尋久；上限 EMBED_TIMEOUT_MAX_S），
         沒給用設定的 query_embed_timeout_s。回應同 GET /search（含內文；只聽 127.0.0.1，記憶伺服器只轉卡名、層、分數出去）。
-        出錯只記例外型別，不印查詢句：沒嵌入後端 503、其他 500。"""
+        出錯記法見 _log_search_failure：沒嵌入後端 503、其他 500。"""
         body = self._parse_json_body()
         if not isinstance(body, dict) or not isinstance(body.get("query"), str) or not isinstance(body.get("layers"), list):
             self._send_error(400, "body needs query (string) and layers (list)")
@@ -565,8 +602,8 @@ class VectorServiceHandler(BaseHTTPRequestHandler):
         except NoEmbedderError:
             self._send_error(503, "no embedding backend")
             return
-        except Exception as e:  # noqa: BLE001  例外訊息可能帶查詢句或卡文字：只記型別
-            print(f"[service] POST /search failed: {type(e).__name__}", file=sys.stderr, flush=True)
+        except Exception as e:  # noqa: BLE001
+            _log_search_failure(e, body["query"])
             self._send_error(500, type(e).__name__)
             return
         self._send_json(results)

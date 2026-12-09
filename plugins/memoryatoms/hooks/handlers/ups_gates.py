@@ -17,11 +17,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from wg_core import _now_iso, _atom_debug_error, _atom_debug_log, user_own_text, user_typed_text, v6_enabled, WORKFLOW_DIR
+from wg_core import (_now_iso, _atom_debug_error, _atom_debug_log, find_project_root, org_memory_root, user_own_text,
+                     user_typed_text, v6_enabled, WORKFLOW_DIR)
 from transcript import parse_record  # lib/ 由 wg_core 放進 sys.path
 from harness_text import drop_pasted_bodies  # lib/
 import i18n  # lib/（wg_core 已放進 sys.path）：給人看的提示走語言表
-from wg_extraction import detect_signal, extract_veto_hints, extract_veto_question, settle_pending_veto
+from wg_extraction import detect_role_signal, detect_signal, extract_veto_hints, extract_veto_question, settle_pending_veto
 from wg_evasion import is_dismiss_prompt
 
 # Ollama client（dispatcher 已加 tools/ 到 sys.path）；用本檔位置推樹根，不用 Path.home()
@@ -199,6 +200,94 @@ def track_turn_prompts(state: Dict[str, Any], clean_prompt: str, v6: Optional[bo
     state["turn_open"] = True
 
 
+_POLICY_VIEW_KEY = "extract_policy_view"
+
+
+def _file_stamps(paths: List[str]) -> Dict[str, Optional[int]]:
+    stamps: Dict[str, Optional[int]] = {}
+    for p in paths:
+        try:
+            stamps[p] = os.stat(p).st_mtime_ns
+        except OSError:
+            stamps[p] = None
+    return stamps
+
+
+def _clean_terms(raw: Any) -> List[str]:
+    """詞庫正規化：小寫、去空白、至少兩個字、去重；長的排前面（命中時回報較具體的那個）。"""
+    terms = {str(t).strip().lower() for t in raw if t is not None}
+    return sorted((t for t in terms if len(t) >= 2), key=lambda t: (-len(t), t))
+
+
+def _learned_terms() -> List[str]:
+    from lib.atom_locations import LEARNED_LEXICON_PATH, TAXONOMY_LEARNED_PATH
+    out: List[str] = []
+    for path in (TAXONOMY_LEARNED_PATH, LEARNED_LEXICON_PATH):
+        if path.is_file():
+            out += list((json.loads(path.read_text(encoding="utf-8-sig")).get("terms") or {}))
+    return out
+
+
+def _lexicon_terms(project_root: Optional[Path]) -> List[str]:
+    """目標物詞庫（專案卡的觸發詞不在這裡，每則從 state 的 atom_index 現拿）：本專案專名（lib/realm_gate.project_terms）、
+    範疇詞與 Lv1 名（lib/atom_taxonomy）、學到的詞（lib/atom_locations 的兩份 learned 檔）。單一來源讀不到就跳過並記 debug。"""
+    def from_project() -> List[str]:
+        from lib.realm_gate import project_terms
+        return list(project_terms(project_root)) if project_root else []
+
+    def from_taxonomy() -> List[str]:
+        from lib.atom_taxonomy import category_term_pairs, core_categories
+        return [t for t, _ in category_term_pairs()] + core_categories()
+
+    terms: List[str] = []
+    for source, load in (("project", from_project), ("taxonomy", from_taxonomy), ("learned", _learned_terms)):
+        try:
+            terms += load()
+        except Exception as e:
+            _atom_debug_error(f"user_extract_gate:terms:{source}", e)
+    return _clean_terms(terms)
+
+
+def _project_triggers(state: Dict[str, Any]) -> List[str]:
+    """本專案記憶索引裡卡片的觸發詞（開場 hook 存的 state["atom_index"]["project"]：[名, 路徑, 觸發詞]）；沒有回 []。
+    每則提示都跑、可能上千個：只轉小寫、濾掉單字，不去重不排序（只問有沒有命中）。"""
+    out: List[str] = []
+    for row in (state.get("atom_index") or {}).get("project") or []:
+        if not (isinstance(row, list) and len(row) > 2 and isinstance(row[2], list)):
+            continue
+        out += [t.strip().lower() for t in row[2] if isinstance(t, str) and len(t.strip()) >= 2]
+    return out
+
+
+def extract_policy_signal(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """這位使用者受管就回 {"cues": [階段詞…], "threshold": 門檻, "terms": [目標物詞庫…]}（cues／threshold 是 lib/extract_policy
+    的 RoleView.signal_cues／signal_threshold，terms 見 _lexicon_terms）；沒職能、沒策略檔、不受管 → None。
+    職能取 state 的 user_identity.roles（開場 hook 寫的）；組織層根＝wg_core.org_memory_root，專案層＝專案根/.claude/memory。
+    結果記在 state[extract_policy_view]（session 內有效）：職能沒變、兩份策略檔 mtime 沒變就不重讀（冷讀要載模組、找兩個根、
+    讀詞庫，數十 ms）。策略檔的問題不在這裡印（萃取 worker 與 session_end 會印）。"""
+    ident = state.get("user_identity")
+    roles = [r for r in (ident.get("roles") or []) if isinstance(r, str) and r.strip()] if isinstance(ident, dict) else []
+    if not roles:
+        return None   # 沒職能就不讀策略檔（每則訊息都會走到這裡）
+    cached = state.get(_POLICY_VIEW_KEY)
+    if (isinstance(cached, dict) and cached.get("roles") == roles and isinstance(cached.get("files"), dict)
+            and (cached.get("signal") is None or "terms" in cached["signal"])   # 舊形狀（沒有詞庫）當沒快取
+            and _file_stamps(list(cached["files"])) == cached["files"]):
+        return cached.get("signal")
+    from lib.extract_policy import ORG_FILE_REL, PROJECT_FILE_REL, effective_for, load_policy   # 有職能才載（HOOK_IMPORT_ON_USE）
+    cwd = str((state.get("session") or {}).get("cwd") or "")
+    root = (state.get("atom_index") or {}).get("project_root") or (find_project_root(cwd) if cwd else None)
+    org_root = org_memory_root()
+    project_mem = Path(root) / ".claude" / "memory" if root else None
+    stamps = _file_stamps([str(Path(base) / rel) for base, rel in ((org_root, ORG_FILE_REL), (project_mem, PROJECT_FILE_REL))
+                           if base is not None])   # 先記 mtime 再讀：讀的當下被改，下一則就會重讀
+    view = effective_for(load_policy(org_root, project_mem), roles)
+    signal = None if view is None else {"cues": list(view.signal_cues), "threshold": view.signal_threshold,
+                                        "terms": _lexicon_terms(Path(root) if root else None)}
+    state[_POLICY_VIEW_KEY] = {"roles": roles, "files": stamps, "signal": signal}
+    return signal
+
+
 def run_pre_gates(
     session_id: str,
     state: Dict[str, Any],
@@ -230,7 +319,20 @@ def run_pre_gates(
     ue_config = config.get("userExtraction", {})
     if own and ue_config.get("enabled", False):
         try:
-            det = detect_signal(own)
+            try:
+                managed = extract_policy_signal(state)
+            except Exception as e:   # 策略讀不到＝照不受管的偵測
+                _atom_debug_error("user_extract_gate:policy", e)
+                managed = None
+            # 受管職能（企劃等）：階段詞＋目標物兩訊號組合，窗口＝上一則＋本則使用者訊息；不受管照內建偵測
+            if managed is None:
+                det = detect_signal(own)
+            else:
+                recent = state.get("recent_user_prompts") or []
+                prev = user_own_text(recent[-2]) if len(recent) > 1 else ""
+                det = detect_role_signal(own, stage_cues=managed["cues"], prev_prompt=prev,
+                                         target_terms=managed["terms"] + _project_triggers(state),
+                                         threshold=managed["threshold"])
             if det.get("signal"):
                 turn_n = state.get("topic_tracker", {}).get("prompt_count", 0)
                 pending = state.setdefault("pending_user_extract", [])
@@ -265,6 +367,10 @@ def run_pre_gates(
             if wr in ("wrote", "deduped"):
                 lines.append(
                     i18n.t("hook.ups_gates.decision_statement_detected_recorded", stmt=stmt, where=where)
+                )
+            elif wr == "staged":   # 受管職能的發想：追加到本人暫存主題檔，不是卡，不進否決問句（written 只收 wrote／deduped）
+                lines.append(
+                    i18n.t("hook.ups_gates.decision_statement_detected_staged", stmt=stmt, path=ext.get("staged_path", ""))
                 )
             elif wr == "failed":
                 lines.append(

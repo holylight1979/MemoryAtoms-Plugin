@@ -2,7 +2,7 @@
 
 > **Model**: gemma4:e4b
 > **Parameters**: think=auto, temperature=0, num_predict=200
-> **Input**: `{{user_prompt}}` + `{{assistant_last_600_chars}}`
+> **Input**: `{{role_hint}}`（職能提示，可為空）+ `{{user_prompt}}` + `{{assistant_last_600_chars}}`
 > **Purpose**: Structured extraction + scope/audience/trigger inference for L1-passed candidates
 
 ---
@@ -16,9 +16,13 @@
   "scope": "personal|shared|role",
   "audience": "programmer",
   "trigger": ["pnpm", "npm", "套件管理"],
-  "statement": "以後一律用 pnpm 取代 npm"
+  "statement": "以後一律用 pnpm 取代 npm",
+  "stage": "ideation|trial|planned|confirmed",
+  "topic": "一句話主題，給發想串分檔用"
 }
 ```
+
+`stage`、`topic` 為選填：判不出就省略；`topic` 只有 stage=ideation 才給。
 
 When `conf < 0.70`, output `{"decision": false}` (no scope/trigger needed).
 
@@ -99,6 +103,8 @@ scope 判定（問「這條是遷就專案、還是遷就這個人？」）：
    AI 回應：（無）
    → {"decision": false}
    （派給這個 session 的角色、步驟與路徑，只在這次有效，不是跨專案知識）
+
+{{role_hint}}
 
 使用者的話：{{user_prompt}}
 

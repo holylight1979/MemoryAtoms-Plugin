@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional
 _CODE_ROOT = Path(__file__).resolve().parent.parent   # 程式碼根：lib.* 與兄弟工具從本樹載
 if str(_CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(_CODE_ROOT))
-from lib.project_root import claude_data_dir  # noqa: E402
+from lib.project_root import claude_data_dir, vector_service_port  # noqa: E402
 from lib.wg_platform import no_window_flags  # noqa: E402
 from lib.i18n import t  # noqa: E402
 
@@ -429,6 +429,37 @@ def reconcile_inbound_refs(slug: str, target_index: Path, dry_run: bool) -> List
 # ─── 子命令 ───────────────────────────────────────────────────────────────────
 
 
+def reindex_local_vector() -> None:
+    """搬完請本機向量服務做一次增量重建，向量庫裡那張卡的層標籤才跟著新位置。
+    本機向量關著（接記憶伺服器的機器）或服務沒在跑（沒有 workflow/vector_ready.flag）→ 什麼都不做；
+    失敗 fail-open：stderr 一行，不影響搬卡結果。判法同 hooks/wg_atoms_vector.local_vector_on。"""
+    try:
+        workflow = CLAUDE_DIR / "workflow"
+        vs: Dict[str, Any] = {}
+        for name in ("config.json", "config.local.json"):   # 本機檔同鍵蓋過
+            try:
+                section = json.loads((workflow / name).read_text(encoding="utf-8")).get("vector_search")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(section, dict):
+                vs.update(section)
+        from lib.server_config import client_vector_on, server_configured
+        if server_configured():
+            from lib.server_proxy import ServerProxy
+            on = ServerProxy.from_config().local_vector_on(vs)
+        else:
+            on = client_vector_on(vs, True)
+        if not on or not (workflow / "vector_ready.flag").exists():
+            return
+        import urllib.request
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{vector_service_port()}/index/incremental",
+            data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=3).close()
+    except Exception as e:  # noqa: BLE001 — 重建是搬卡的附帶動作，失敗不翻搬卡結果
+        print(f"[atom-move] vector reindex skipped: {e}", file=sys.stderr)
+
+
 def cmd_move(args):
     slug = args.atom
     from_dir = Path(args.src)
@@ -538,6 +569,7 @@ def cmd_move(args):
     if gate_note:
         report["note"] = gate_note
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    reindex_local_vector()
     if new_errs:
         sys.exit(2)
 

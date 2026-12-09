@@ -235,17 +235,32 @@ def decision_skip_reason(text: str):
     return None
 
 
-def decision_prompt(user_prompt: str, assistant_last: str = "") -> str:
-    """組決策萃取 prompt（樣板檔最後一個 fenced block）。樣板讀不到丟 OSError，由呼叫端決定（不默默回空）。"""
+def decision_prompt(user_prompt: str, assistant_last: str = "", role_hint: str = "") -> str:
+    """組決策萃取 prompt（樣板檔最後一個 fenced block）。樣板讀不到丟 OSError，由呼叫端決定（不默默回空）。
+    role_hint 空：整段移除 {{role_hint}} 佔位與其後空行，輸出與沒有該佔位的舊樣板逐位元相同。
+    role_hint 非空（lib/extract_policy 的 RoleView.l2_hint）：換成「職能提示＋stage 判定段」，
+    stage 段在 prompts/user-decision-l2-stage.md；讀不到只注入職能提示並 stderr 一行。"""
     raw = DECISION_PROMPT_PATH.read_text(encoding="utf-8")
     blocks = re.findall(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
     template = blocks[-1] if blocks else raw
+    if role_hint:
+        injected = role_hint
+        stage_path = DECISION_PROMPT_PATH.with_name("user-decision-l2-stage.md")
+        try:
+            injected += "\n\n" + stage_path.read_text(encoding="utf-8").rstrip("\n")
+        except OSError as e:
+            print(f"[decision_prompt] stage 段讀不到，只注入職能提示：{e}", file=sys.stderr)
+        template = template.replace("{{role_hint}}", injected)
+    else:
+        template = template.replace("{{role_hint}}\n\n", "")
+        template = template.replace("{{role_hint}}", "")  # 非獨立一行的佔位只清掉本身
     template = template.replace("{{user_prompt}}", user_prompt)
     return template.replace("{{assistant_last_600_chars}}", assistant_last or "（無）")
 
 
 def parse_decision_response(raw: str):
-    """解析決策萃取回覆成 dict（容忍 code fence、前後雜字）；讀不出回 None。"""
+    """解析決策萃取回覆成 dict（容忍 code fence、前後雜字）；讀不出回 None。
+    回覆物件的欄位原樣保留，不驗值：選填的 stage、topic 有給就照帶出去。"""
     if not raw:
         return None
     raw = re.sub(r'^```(?:json)?\s*\n?', '', raw.strip())

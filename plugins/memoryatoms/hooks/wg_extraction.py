@@ -14,7 +14,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from wg_core import (
     CLAUDE_DIR, CODE_DIR, WORKFLOW_DIR,
@@ -274,19 +274,22 @@ def _should_skip(prompt: str) -> bool:
 _SIGNAL_THRESHOLD = 0.4
 
 
-def detect_signal(prompt: str) -> Dict:
+def detect_signal(prompt: str, *, threshold: Optional[float] = None, suppress_negative: bool = False) -> Dict:
     """Detect user decision/preference signals in prompt text.
 
+    threshold：門檻（預設 _SIGNAL_THRESHOLD）；suppress_negative：不扣內建負詞（「試試」「可能」對企劃是試做訊號，不是猶豫）。
+    兩個都不帶＝內建詞與門檻，行為同前。
     Returns {"signal": bool, "score": float, "matched": ["keyword1", "pattern2"]}
     """
     if _should_skip(prompt):
         return {"signal": False, "score": 0.0, "matched": []}
 
+    keywords = _STRONG + _MEDIUM if suppress_negative else _ALL_KEYWORDS
     prompt_lower = prompt.lower()
     score = 0.0
     matched: List[str] = []
 
-    for keyword, weight in _ALL_KEYWORDS:
+    for keyword, weight in keywords:
         if keyword in prompt_lower:
             score += weight
             matched.append(keyword)
@@ -296,8 +299,78 @@ def detect_signal(prompt: str) -> Dict:
             score += weight
             matched.append(name)
 
-    signal = score >= _SIGNAL_THRESHOLD
+    signal = score >= (_SIGNAL_THRESHOLD if threshold is None else threshold)
     return {"signal": signal, "score": round(score, 2), "matched": matched}
+
+
+# 受管職能（企劃等）：單一層詞句分不出「在想今天吃什麼」和「在想新手引導要不要改」，改成兩訊號組合——
+# 階段詞（發想／嘗試／規劃／確認的口語）＋目標物（講的是哪個東西），兩個都在才過門檻；明確要求記下單獨就過。
+_STAGE_WEIGHT = 0.3          # 階段詞：命中幾個都只算一次，單獨不過門檻
+_TARGET_WEIGHT = 0.2         # 目標物：詞庫命中或有受詞的句型，單獨不過門檻
+_WINDOW_BONUS = 0.1          # 上一則＋本則合起來兩者都有（目標物在上一則講、本則才說「在想要不要」）
+_RECORD_WEIGHT = 0.4         # 明確要求記下：單獨就過，主題由 L2 回看上一句補
+_RECORD_ASKS = ("記著", "先記", "幫我記", "先存", "記一下")
+# 有受詞的句型：「把／將 <2–12 字> 改成…」，「把 X 從 A 改成 B」的 X 也算（新概念第一次出現時詞庫還沒有）
+_TARGET_SYNTAX = re.compile(r"[把將][^，。！？,.!?\n]{2,12}?(?:從|改成|調成|換成|改為|設成|拿掉|加上)")
+
+
+def _first_word(text_lower: str, words: Sequence[str]) -> Optional[str]:
+    return next((w for w in words if w and w.lower() in text_lower), None)
+
+
+def _target_in(text: str, terms: Sequence[str], strip_words: Sequence[str]) -> Optional[str]:
+    """目標物：先看有受詞的句型；再拿掉階段詞與記下要求的字樣，比對詞庫（小寫；ASCII 詞前後不可接英數字）。"""
+    if _TARGET_SYNTAX.search(text):
+        return "syntax:object"
+    rest = text.lower()
+    for w in strip_words:
+        rest = rest.replace(w.lower(), "\n")
+    for term in terms:
+        i = rest.find(term)
+        while i >= 0:
+            end = i + len(term)
+            if not term.isascii() or ((i == 0 or not _ascii_alnum(rest[i - 1]))
+                                      and (end >= len(rest) or not _ascii_alnum(rest[end]))):
+                return term
+            i = rest.find(term, i + 1)
+    return None
+
+
+def _ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def detect_role_signal(prompt: str, *, stage_cues: Sequence[str], target_terms: Sequence[str],
+                       prev_prompt: str = "", threshold: Optional[float] = None) -> Dict:
+    """受管職能的偵測：內建正向詞與句型照算（不扣負詞），加兩訊號組合——階段詞 0.3、目標物 0.2、
+    上一則＋本則合起來兩者都有再 +0.1、明確要求記下 0.4；門檻預設 _SIGNAL_THRESHOLD。
+    stage_cues：職能的階段詞（lib/extract_policy 的 RoleView.signal_cues）；target_terms：小寫詞庫（專案詞、範疇詞、學到的詞、
+    專案卡的觸發詞）；prev_prompt：上一則使用者訊息。回傳形狀同 detect_signal。"""
+    if _should_skip(prompt):
+        return {"signal": False, "score": 0.0, "matched": []}
+    base = detect_signal(prompt, suppress_negative=True)
+    score, matched = base["score"], list(base["matched"])
+    low = prompt.lower()
+    strip = tuple(stage_cues) + _RECORD_ASKS
+    stage = _first_word(low, stage_cues)
+    target = _target_in(prompt, target_terms, strip)
+    if stage:
+        score += _STAGE_WEIGHT
+        matched.append(f"stage:{stage}")
+    if target:
+        score += _TARGET_WEIGHT
+        matched.append(f"target:{target}")
+    window_stage = stage or (prev_prompt and _first_word(prev_prompt.lower(), stage_cues))
+    window_target = target or (prev_prompt and _target_in(prev_prompt, target_terms, strip))
+    if (stage or target) and window_stage and window_target:
+        score += _WINDOW_BONUS
+        matched.append("window")
+    record = _first_word(low, _RECORD_ASKS)
+    if record:
+        score += _RECORD_WEIGHT
+        matched.append(f"record:{record}")
+    score = round(score, 2)   # 0.3+0.1 這類浮點和先收齊再比門檻
+    return {"signal": score >= (_SIGNAL_THRESHOLD if threshold is None else threshold), "score": score, "matched": matched}
 
 
 # ─── 否決剛記的決策：字樣只是提示（規則 EXTRACT_VETO_NEEDS_JUDGMENT）───────────

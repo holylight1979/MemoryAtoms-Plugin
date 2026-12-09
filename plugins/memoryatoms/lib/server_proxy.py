@@ -50,6 +50,7 @@
       candidate_atom 先過自動寫卡閘（lib/auto_write_gate：專案沒記憶層不寫、觸發詞去日常字與別張卡名）再 lib.atom_io.write_atom
                      （全域、shared 卡沒帶 domain 走決策萃取寫卡同一個範疇閘）
       candidate_review 本機萃取寫中等把握候選的同一支（hooks/user-extract-worker._write_pending_candidate）→ 同一個待審檔
+      candidate_staging 不寫卡：lib/extract_staging.append_staging_line 追加一行進本人暫存主題檔（只給 msg.user 本人）
       heal_proposal  tools/atom-heal.py 的 heal_L2 套用段（模型那一步換成照念伺服器的提案）
       merge_proposal 不改卡：兩張卡都在這台、層對，就加一行進那一層的人工待審檔
                      <那層記憶目錄>/personal/auto/<人>/_pending.merge-proposals.md（lib/memory_layout.pending_dir；
@@ -160,7 +161,7 @@ LOCAL_MODE = "decide"       # 沒有伺服器：沒有大模型工作，本機�
 MECHANICAL_JOBS = frozenset({protocol.JOB_LEVEL_CHANGE, protocol.JOB_INDEX_FIX,
                              protocol.JOB_HEAL_L1, protocol.JOB_REALM_MOVE})
 LLM_JOBS = frozenset({protocol.JOB_CANDIDATE_ATOM, protocol.JOB_CANDIDATE_REVIEW, protocol.JOB_HEAL_PROPOSAL,
-                      protocol.JOB_MERGE_PROPOSAL})
+                      protocol.JOB_MERGE_PROPOSAL, protocol.JOB_CANDIDATE_STAGING})
 JOBS_BY_MODE = {   # 管理者發的探測與問卷（protocol.ADMIN_JOBS）不改卡、不靠大模型：每個模式都套（apply 另照 ADMIN_JOBS 現值補）
     "observe": protocol.ADMIN_JOBS,
     "decide": MECHANICAL_JOBS | protocol.ADMIN_JOBS,
@@ -1203,10 +1204,25 @@ class RemoteServer(ServerProxy):
             msg["name"] = name[:protocol.LABEL_MAX]          # 選填：那場在本機 Claude Code 的名字（只供顯示）
         if self.agent:
             msg["agent"] = self.agent                        # 選填：常駐代理程式帶代理名；session 不帶
+        roles = self._roles(session_id)
+        if roles:
+            msg["roles"] = roles                             # 選填：這個人的職能；伺服器產候選卡時照萃取策略收窄落層
         msg.update(self._hello_extra())
         env = self.event("control", "hello", msg)
         env["who"] = self.who()
         return env
+
+    def _roles(self, session_id: str) -> List[str]:
+        """hello 的 roles：這個人的職能（排序去重）。只取那場 state 的 user_identity.roles（開場 hook 寫的，候選池同一份）；
+        沒 session_id、state 不在或沒這段 → []（不帶 roles）。不另外解析職能：解析鏈會讀設定、可能排降級事件。代理不帶（職能是人的）。"""
+        if self.agent or not session_id:
+            return []
+        state = _read_json(self.data_root / "workflow" / f"state-{session_id}.json")
+        ident = state.get("user_identity") if isinstance(state, dict) else None
+        raw = ident.get("roles") if isinstance(ident, dict) else None
+        if not isinstance(raw, list):
+            return []
+        return sorted({r.strip() for r in raw if isinstance(r, str) and r.strip()})
 
     def _hello_extra(self) -> Dict[str, Any]:
         """hello 依宿主多帶（或改寫）的欄位：一般 session 不多帶；PersonalServer 帶 health_numbers、常駐代理程式的子類補它登記的 hello 欄。"""
@@ -1767,6 +1783,34 @@ class RemoteServer(ServerProxy):
             return True
         _warn(f"review candidate {msg.get('title')!r} not written to the pending-review file")
         return False
+
+    def _apply_job_candidate_staging(self, item: Dict[str, Any]) -> bool:
+        """發想階段的候選：不寫卡，追加一行到本人暫存主題檔（lib/extract_staging.append_staging_line，本機萃取同一支）。
+        只給本人：msg.user 不是這台的使用者就不套（stderr 一行、回 False，伺服器重送滿次數就丟並記拒收）。
+        記憶目錄＝收件條件那一層（同 candidate_atom 補 project_cwd 那層）；topic 清成空檔名時用 statement 的卡名當檔名。"""
+        msg = item["msg"]
+        user = str(msg["user"])
+        if user != self.identity.user:
+            _warn(f"staging line for {user!r} is not this user's ({self.identity.user!r}); not applied")
+            return False
+        memory_dir = self._layer_dir(item.get("who") or {})
+        if memory_dir is None:
+            return False
+        try:
+            from .extract_staging import append_staging_line
+            from .ollama_extract_core import decision_slug
+        except ImportError:
+            from extract_staging import append_staging_line
+            from ollama_extract_core import decision_slug
+        statement = str(msg["statement"])
+        fallback = decision_slug(statement)   # topic 清成空檔名時的檔名，同本機萃取（決策陳述的卡名）
+        try:
+            append_staging_line(memory_dir, user, str(msg["staging_dir"]), str(msg["topic"]), statement,
+                                str(msg["src"]), fallback)
+        except OSError as e:
+            _warn(f"staging line not written: {e}")
+            return False
+        return True
 
     def _layer_root(self, who: Dict[str, Any]) -> Optional[Path]:
         """收件條件的 scope → 那一層的根（write_atom 的 project_cwd）：根層＝資料根、組織層＝組織層 repo、專案＝專案根。"""

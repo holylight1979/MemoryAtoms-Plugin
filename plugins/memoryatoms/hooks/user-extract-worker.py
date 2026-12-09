@@ -37,7 +37,7 @@ if _HOOKS_DIR not in sys.path:
 from wg_core import (
     CLAUDE_DIR, WORKFLOW_DIR,
     cwd_to_project_slug, get_transcript_path, find_project_root,
-    _is_under_claude_dir, user_own_text, append_guard_log,
+    _is_under_claude_dir, user_own_text, append_guard_log, org_memory_root,
 )
 from wg_roles import get_current_user
 import i18n  # lib/：給人看的提示走語言表
@@ -58,6 +58,9 @@ from lib.ollama_extract_core import (
     decision_prompt, parse_decision_response, decision_slug,
 )
 from lib.atom_io import write_atom
+from lib.extract_policy import effective_for, load_policy, resolve_stage, role_hint_with_topics, route
+from lib.extract_evidence import session_evidence
+from lib.extract_staging import append_staging_line, list_topics
 from lib.memory_layout import assert_memory_path_allowed, pending_dir
 from lib.transcript import last_assistant_text
 from wg_evasion import evaluate_session
@@ -121,9 +124,12 @@ def _load_l1_prompt(user_prompt: str) -> str:
         return ""
 
 
-def _load_l2_prompt(user_prompt: str, assistant_last: str) -> str:
-    """Load L2 prompt template and fill placeholders（組法在 lib/ollama_extract_core.decision_prompt）。"""
+def _load_l2_prompt(user_prompt: str, assistant_last: str, role_hint: str = "") -> str:
+    """Load L2 prompt template and fill placeholders（組法在 lib/ollama_extract_core.decision_prompt）。
+    role_hint：受管職能的提示（萃取策略 RoleView.l2_hint）；不受管不帶，呼叫照舊。"""
     try:
+        if role_hint:
+            return decision_prompt(user_prompt, assistant_last, role_hint=role_hint)
         return decision_prompt(user_prompt, assistant_last)
     except (OSError, UnicodeDecodeError) as e:
         _atom_debug_error("user-extract:load_l2_prompt", e)
@@ -202,7 +208,11 @@ def _parse_l2_response(raw: str) -> Optional[Dict]:
     return parse_decision_response(raw)
 
 
-def _call_l2(prompt_text: str) -> Optional[Dict]:
+L2_NUM_PREDICT = 200           # L2 回覆上限（token）
+L2_NUM_PREDICT_MANAGED = 260   # 受管職能：回覆多 stage／topic 兩欄
+
+
+def _call_l2(prompt_text: str, num_predict: int = L2_NUM_PREDICT) -> Optional[Dict]:
     """L2: gemma4:e4b structured extraction. Falls back to default model."""
     try:
         client = get_client()
@@ -213,7 +223,7 @@ def _call_l2(prompt_text: str) -> Optional[Dict]:
             timeout=120,
             think="auto",
             temperature=0,
-            num_predict=200,
+            num_predict=num_predict,
         )
         result = _parse_l2_response(raw)
         if result:
@@ -225,7 +235,7 @@ def _call_l2(prompt_text: str) -> Optional[Dict]:
             timeout=120,
             think="auto",
             temperature=0,
-            num_predict=200,
+            num_predict=num_predict,
         )
         return _parse_l2_response(raw)
     except Exception as e:
@@ -331,14 +341,66 @@ def classify_write_target(write_scope: str, slug: str, triggers: List[str], stat
     return out
 
 
+# ─── 萃取策略（lib/extract_policy）：受管職能才走；沒策略檔或不受管 → 今天的路徑一行不動 ───────────
+
+def _session_roles(state: Dict[str, Any], cwd: str, user: str) -> List[str]:
+    """這個人的職能，來源同候選池：state 的 user_identity.roles（開場 hook 寫的）；沒有才問 wg_roles。查不到回 []。"""
+    ident = state.get("user_identity") if isinstance(state, dict) else None
+    if isinstance(ident, dict) and isinstance(ident.get("roles"), list):
+        return [r for r in ident["roles"] if isinstance(r, str) and r.strip()]
+    try:
+        from wg_roles import load_user_role
+        return list(load_user_role(cwd, user).get("roles") or [])
+    except Exception as e:  # noqa: BLE001 — 職能查不到＝不受管，走今天的路徑
+        print(i18n.t("hook.user_extract_worker.roles_unavailable", error=e), file=sys.stderr)
+        return []
+
+
+def _staging_mem_root(layer_root: Optional[str]) -> Path:
+    """暫存主題檔所在的記憶目錄：自動寫卡閘的落點層有根就是 <根>/.claude/memory，沒有就根層 memory/。"""
+    return Path(layer_root) / ".claude" / "memory" if layer_root else CLAUDE_DIR / "memory"
+
+
+def _role_hint(view, cwd: str, user: str) -> str:
+    """受管職能給 L2 的提示句：職能提示＋本人既有發想主題名（lib/extract_policy.role_hint_with_topics），
+    讓同一串發想沿用同名主題檔。主題列不出來只少那一行，stderr 一行。"""
+    topics: List[str] = []
+    try:
+        from lib.auto_write_gate import auto_write_layer
+        topics = list_topics(_staging_mem_root(auto_write_layer(cwd)[1]), user, view.staging_dir)
+    except OSError as e:
+        print(f"[extract-policy] staging topics unavailable, prompt goes without them: {e}", file=sys.stderr)
+    return role_hint_with_topics(view, topics)
+
+
+def policy_view(state: Dict[str, Any], cwd: str, user: str):
+    """這位使用者受管就回 RoleView（lib/extract_policy）；沒策略檔、不受管、讀策略出錯回 None（走今天的路徑）。
+    策略檔有問題（壞 JSON、未知鍵…）每條 stderr 一行，合法部分照用。"""
+    try:
+        project_root = find_project_root(cwd) if cwd else None
+        project_mem = Path(project_root) / ".claude" / "memory" if project_root else None
+        policy = load_policy(org_memory_root(), project_mem)
+    except Exception as e:  # noqa: BLE001 — 讀不到策略＝照今天的路徑
+        print(i18n.t("hook.user_extract_worker.policy_unavailable", error=e), file=sys.stderr)
+        return None
+    for problem in policy.problems:
+        print(i18n.t("hook.user_extract_worker.policy_problem", problem=problem), file=sys.stderr)
+    if policy.is_empty():
+        return None
+    return effective_for(policy, _session_roles(state, cwd, user))
+
+
 def _write_atom_via_mcp(
     l2_result: Dict, candidate: Dict, session_id: str, user: str,
-    config: Dict,
+    config: Dict, managed: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Write atom via funnel write_atom (lib/atom_io).
 
     走 funnel — 自動產生 audit log + 統一 atomic write 行為。
-    Returns 'wrote' | 'deduped' | 'rejected' | 'blocked'（自動寫卡閘擋下：專案沒有記憶層、觸發詞全是日常字或別張卡名）| 'failed'.
+    managed：受管職能才給 {"view": RoleView, "evidence": (stage, rel)}（萃取策略，lib/extract_policy）；
+    None＝今天的三分落層原樣。受管時三分結果只會被收窄（route），發想階段改追加本人暫存主題檔。
+    Returns 'wrote' | 'deduped' | 'rejected' | 'blocked'（自動寫卡閘擋下：專案沒有記憶層、觸發詞全是日常字或別張卡名）| 'failed'
+    | 'staged'（受管職能的發想：追加到暫存主題檔，不寫卡）.
     """
     statement = l2_result.get("statement", "")
     scope = l2_result.get("scope", "personal")
@@ -380,6 +442,20 @@ def _write_atom_via_mcp(
             append_guard_log("scope_hint", {"event": "hint", "rule": "PROJECT_RULE_WORDS_ARE_HINTS", "session_id": session_id,
                                             "slug": slug, "hits": sig["hits"], "statement": statement[:120]})
 
+    # 萃取策略（受管職能）：今天的三分結果再依階段收窄；落層決定留帳 guard-extract_route 供 /memory classify 與事後對帳
+    policy_route = None
+    if managed is not None:
+        view = managed["view"]
+        ev_stage, ev_rel = managed["evidence"]
+        stage = resolve_stage(ev_stage, l2_result.get("stage"))
+        policy_route = route(view, stage, write_scope, evidence_rel=ev_rel)
+        append_guard_log("extract_route", {"event": "route", "session_id": session_id, "slug": slug,
+                                           "role": view.role, "stage": stage, "evidence_rel": ev_rel,
+                                           "scope_today": write_scope, "target": policy_route.target,
+                                           "statement": statement[:120]})
+        if policy_route.target != "staging":
+            write_scope = policy_route.target
+
     # 自動寫卡閘的落點層（lib/auto_write_gate）先問：專案沒有記憶層就不定位、不分類、不寫（定位會沿路建資料夾，分類可能叫模型）。
     # write_atom 自己也會判；這裡先判是為了不在使用者的專案裡留下空資料夾。
     from lib.auto_write_gate import LAYER_NONE, auto_write_layer, no_layer_line
@@ -387,6 +463,17 @@ def _write_atom_via_mcp(
     if write_scope != "global" and layer_kind == LAYER_NONE:
         print(no_layer_line("hook:user-extract", layer_root or cwd), file=sys.stderr)
         return "blocked"
+    if policy_route is not None and policy_route.target == "staging":
+        topic = str(l2_result.get("topic") or "").strip()
+        mem_root = _staging_mem_root(layer_root)
+        try:
+            path = append_staging_line(mem_root, user, managed["view"].staging_dir, topic, statement, turn_id, slug)
+        except OSError as e:
+            print(i18n.t("hook.user_extract_worker.staging_failed", path=mem_root, error=e), file=sys.stderr)
+            return "failed"
+        print(i18n.t("hook.user_extract_worker.staging_appended", path=path), file=sys.stderr)
+        candidate["staged_path"] = path.relative_to(mem_root).as_posix()   # UPS 通知「已記到 <相對記憶根>」用；不是卡，不給 atom_path
+        return "staged"
 
     # 去重預檢：用 funnel 的正規定位（locate_atom）找既有檔。核心層 atom 住
     # memory/<範疇>/[Lv2]/，自算扁平路徑永遠 miss、去重形同死碼。
@@ -457,6 +544,7 @@ def _write_atom_via_mcp(
             domain=domain,
             provenance=provenance,
             quote=quote_line,
+            **({"depends": list(policy_route.depends)} if policy_route is not None and policy_route.depends else {}),
         )
     except Exception as e:
         _atom_debug_error("user-extract:_write_atom", e)
@@ -614,6 +702,10 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
     # Get assistant context
     assistant_last = _get_assistant_last_600(session_id, cwd)
 
+    # 萃取策略：受管職能才有 view（L2 帶職能提示、落層照階段收窄）；None＝今天的路徑
+    view = policy_view(state, cwd, user)
+    role_hint = _role_hint(view, cwd, user) if view else ""   # 一輪組一次：本輪的暫存行在迴圈後才寫
+
     # Session budget tracker
     budget = SessionBudgetTracker(budget=token_budget)
 
@@ -719,7 +811,7 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
             continue
 
         # ── L2: structured extraction ─────────────────────────────────
-        l2_prompt = _load_l2_prompt(prompt_text, assistant_last)
+        l2_prompt = _load_l2_prompt(prompt_text, assistant_last, role_hint=role_hint)
         if not l2_prompt:
             processed_indices.append(idx)
             stats["skipped"] += 1
@@ -735,7 +827,7 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
         )
         budget.spend(l2_tok)
 
-        l2_result = _call_l2(l2_prompt)
+        l2_result = _call_l2(l2_prompt, num_predict=L2_NUM_PREDICT_MANAGED) if view else _call_l2(l2_prompt)
         if l2_result is None:
             candidate["retry_count"] = candidate.get("retry_count", 0) + 1
             if candidate["retry_count"] > 2:
@@ -784,6 +876,8 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
             "cwd": cwd,
             "prompt": candidate.get("prompt", ""),  # 使用者原話 → atom `- Quote:`
         })
+        if view is not None:   # 受管職能：L2 判的階段與主題（選填）帶到落層
+            confirmed_extractions[-1].update(stage=l2_result.get("stage"), topic=l2_result.get("topic"))
         processed_indices.append(idx)
         stats["confirmed"] += 1
 
@@ -806,8 +900,13 @@ def run_user_extraction(ctx: Dict[str, Any]) -> Dict[str, Any]:
     # UPS 宣告時能區分成功/失敗（可觀測性鐵律：寫入失敗必須浮出訊號）。
     write_failed: List[str] = []
     category_rejected: List[str] = []
+    managed = None
+    if view is not None and confirmed_extractions:   # 證據一場算一次，有要寫的才算（要讀整份 transcript）
+        root = find_project_root(cwd) if cwd else None
+        evidence = session_evidence(view, get_transcript_path(session_id, cwd), state, Path(root)) if root else (None, None)
+        managed = {"view": view, "evidence": evidence}
     for ext in confirmed_extractions:
-        result = _write_atom_via_mcp(ext, ext, session_id, user, config)
+        result = _write_atom_via_mcp(ext, ext, session_id, user, config, managed=managed)
         ext["write_result"] = result
         if result == "deduped":
             dedup_hit += 1

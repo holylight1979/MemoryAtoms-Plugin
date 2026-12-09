@@ -38,8 +38,8 @@ head/upstream 在 for-each-ref 之後一次固定，歷史檢查與 push 都用�
   HEAD 已前進到 to 的後代則以 HEAD 為源；index.lock 重試的每次嘗試都重驗這些條件。
   SessionStart 的 reason=pull 請求：last_pull 在 `pull.cooldown_s` 內且記憶路徑無本地變更 → 跳過拉段（多 session 連開
   不重複 fetch）；advisory「拉入 N 筆」靠 roots.json pull_reported_at 只報一次。
-  svn：`svn_update_targets` 先 schedule-delete 已驗證退役的 missing，其他 missing 不自動 update（會把檔補回）；
-  update 後只有索引檔的 text 衝突交 resolver，其餘衝突停止本輪。
+  svn：`svn_update_targets` 先把記憶路徑內的 missing（磁碟已不在：退役、搬卡、手刪）全部 schedule-delete 再 update
+  （不先刪，update 會把檔補回）；update 後只有索引檔的 text 衝突交 resolver，其餘衝突停止本輪。
 """
 
 from __future__ import annotations
@@ -1642,32 +1642,34 @@ def _svn_ancestors(pathspecs: Sequence[str]) -> List[str]:
     return out
 
 
-def svn_update_targets(svn: "_Svn", t: SyncTarget, retired_rel: set, env: Dict[str, str],
+def _svn_schedule_missing(svn: "_Svn", t: SyncTarget, exclude: Sequence[str]) -> int:
+    """記憶 pathspec 內 status=missing 的項一律 `svn delete`（排程刪除，回刪除數）：磁碟是記憶的正本，檔不在＝退役、
+    搬卡或手刪，跟 git 的 `add -A` 收刪除同義；不先刪，update 會把檔補回來。exclude 的不碰；父目錄已刪的子項跳過。"""
+    done: List[str] = []
+    for p, item, _ in sorted(svn.status(t.pathspecs), key=lambda e: e[0]):
+        rel = _rel_to(svn.root, p)
+        if not rel or item != "missing" or _excluded(rel, exclude):
+            continue
+        if any(rel.startswith(d + "/") for d in done):
+            continue
+        r = svn.run("delete", "--", rel)
+        if r.returncode != 0:
+            raise _Stop(i18n.t("hook.wg_vcs_sync.svn_delete_failed", rel=rel, err=svn.err(r)))
+        done.append(rel)
+    return len(done)
+
+
+def svn_update_targets(svn: "_Svn", t: SyncTarget, exclude: Sequence[str], env: Dict[str, str],
                        log: Logger) -> Tuple[str, Optional[str], int]:
     """記憶 pathspec 的 `svn update`（git 拉段的 svn 版）。回 (狀態, 理由, 本次 schedule-delete 數)：
       ok       — 已更新、無衝突（或只有索引檔 text 衝突且 resolver 已解開）
-      skipped  — 沒 update：有已驗證退役以外的 missing 檔（update 會把它補回來，交人決定去留）
       conflict — update 後有驅動解不了的衝突（非索引檔、property／tree），工作副本停在衝突態，本輪不得 commit
       error    — update 本身非零、逾時或起不了程序（網路、伺服器、svn 不在）：拉段的事，落 pull_error／`.behind`，
                  不進 push 的 last_error；resolver 起不了程序同逾時 → conflict（工作副本已在衝突態）
-    順序：先把 validated retired 且 missing 的檔 `svn delete`（schedule），再查其他 missing，再 update。
+    順序：先把 missing 的記憶檔 `svn delete`（schedule），再 update。
     update 只對記憶 pathspec，`--accept postpone` 留衝突給 resolver 判；mixed-revision 工作副本可接受。"""
     root = t.root
-    deleted = 0
-    other_missing: List[str] = []
-    for p, item, _ in sorted(svn.status(t.pathspecs), key=lambda e: e[0]):
-        rel = _rel_to(root, p)
-        if not rel or item != "missing":
-            continue
-        if rel in retired_rel:
-            r = svn.run("delete", "--", rel)
-            if r.returncode != 0:
-                raise _Stop(i18n.t("hook.wg_vcs_sync.svn_delete_failed", rel=rel, err=svn.err(r)))
-            deleted += 1
-        else:
-            other_missing.append(rel)
-    if other_missing:
-        return "skipped", i18n.t("hook.wg_vcs_sync.memory_path_has_missing", other_missing=', '.join(other_missing[:3])), deleted
+    deleted = _svn_schedule_missing(svn, t, exclude)
     try:
         u = svn.run("update", "--accept", "postpone", "--", *t.pathspecs)
     except subprocess.TimeoutExpired as e:
@@ -1700,11 +1702,11 @@ def svn_update_targets(svn: "_Svn", t: SyncTarget, retired_rel: set, env: Dict[s
     return "ok", None, deleted
 
 
-def _svn_pull(svn: "_Svn", t: SyncTarget, retired_rel: set, env: Dict[str, str], log: Logger,
-              stop_on_skip: bool) -> Tuple[str, int]:
-    """svn_update_targets 的結果落標記：skipped／error → `.behind`（stop_on_skip 時也 _Stop：commit 已被拒、沒 update
+def _svn_pull(svn: "_Svn", t: SyncTarget, exclude: Sequence[str], env: Dict[str, str], log: Logger,
+              stop_on_error: bool) -> Tuple[str, int]:
+    """svn_update_targets 的結果落標記：error → `.behind`（stop_on_error 時也 _Stop：commit 已被拒、沒 update
     就推不出去）；conflict → `.behind` + _Stop（工作副本停在衝突態不得 commit）；ok → 清 `.behind`。回 (狀態, delete 數)。"""
-    status, reason, deleted = svn_update_targets(svn, t, retired_rel, env, log)
+    status, reason, deleted = svn_update_targets(svn, t, exclude, env, log)
     if status == "ok":
         clear_behind(t.root)
         update_root_record(t, last_pull=_now_iso(), pull_error=None)
@@ -1712,7 +1714,7 @@ def _svn_pull(svn: "_Svn", t: SyncTarget, retired_rel: set, env: Dict[str, str],
     log(i18n.t("hook.wg_vcs_sync.svn_behind_but_merged", root=t.root, reason=reason))
     write_behind(t.root, reason or status)
     update_root_record(t, pull_error=reason)
-    if status == "conflict" or stop_on_skip:
+    if status == "conflict" or stop_on_error:
         raise _Stop(reason or status)
     return status, deleted
 
@@ -1723,12 +1725,11 @@ def _svn_local_changes(svn: "_Svn", t: SyncTarget) -> bool:
 
 
 def _svn_sync(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log: Logger,
-              retired: Sequence[str], reasons: Sequence[str] = ()) -> Dict[str, Any]:
+              reasons: Sequence[str] = ()) -> Dict[str, Any]:
     root = t.root
     svn = _Svn(t, vs, env)
     exclude = vs.get("exclude", DEFAULTS["exclude"])
 
-    retired_rel = {rel for rel in (_rel_to(root, p) for p in retired) if rel}
     if svn.has_conflict(t.pathspecs):
         raise _Stop(i18n.t("hook.wg_vcs_sync.working_copy_has_unresolved"))
 
@@ -1740,30 +1741,24 @@ def _svn_sync(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log: Logge
             log(i18n.t("hook.wg_vcs_sync.svn_reason_pull_within", root=root))
             pull_status = "cooldown"
         else:
-            pull_status, deleted = _svn_pull(svn, t, retired_rel, env, log, stop_on_skip=False)
-    entries = svn.status(t.pathspecs)
-    for p, item, _ in sorted(entries, key=lambda e: e[0]):
+            pull_status, deleted = _svn_pull(svn, t, exclude, env, log, stop_on_error=False)
+    # ── 對齊版控：missing → svn delete（拉段已刪的這裡不會再出現）；unversioned → svn add ──
+    deleted += _svn_schedule_missing(svn, t, exclude)
+    for p, item, _ in sorted(svn.status(t.pathspecs), key=lambda e: e[0]):
         rel = _rel_to(root, p)
-        if not rel:
+        if not rel or item != "unversioned":
             continue
-        if item == "unversioned":
-            abs_p = root / rel
-            files = [rel] if abs_p.is_file() else [
-                (Path(dp) / fn).resolve().relative_to(root.resolve()).as_posix()
-                for dp, _dn, fns in os.walk(abs_p) for fn in fns]
-            for f in files:
-                if _excluded(f, exclude):
-                    continue
-                r = svn.run("add", "--depth", "empty", "--parents", "--", f)
-                if r.returncode != 0:
-                    raise _Stop(i18n.t("hook.wg_vcs_sync.svn_add_failed", f=f, err=svn.err(r)))
-                added += 1
-        elif item == "missing" and rel in retired_rel:
-            # 冪等：只刪 status 仍為 missing（已退役、尚未 svn delete）的檔
-            r = svn.run("delete", "--", rel)
+        abs_p = root / rel
+        files = [rel] if abs_p.is_file() else [
+            (Path(dp) / fn).resolve().relative_to(root.resolve()).as_posix()
+            for dp, _dn, fns in os.walk(abs_p) for fn in fns]
+        for f in files:
+            if _excluded(f, exclude):
+                continue
+            r = svn.run("add", "--depth", "empty", "--parents", "--", f)
             if r.returncode != 0:
-                raise _Stop(i18n.t("hook.wg_vcs_sync.svn_delete_failed", rel=rel, err=svn.err(r)))
-            deleted += 1
+                raise _Stop(i18n.t("hook.wg_vcs_sync.svn_add_failed", f=f, err=svn.err(r)))
+            added += 1
 
     # ── commit targets＝status 實際變更項（_svn_changed，含只改屬性；在 pathspec 內、不被 exclude）＋ --parents 新加的
     #    祖先（祖先只收 added：祖先目錄只改屬性不屬記憶）；一律 --depth empty：pathspec 目錄下別人 svn add 但不屬記憶的檔
@@ -1802,7 +1797,7 @@ def _svn_sync(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log: Logge
             if codes & _SVN_STOP_CODES or not (codes & _SVN_RETRY_CODES):
                 raise _Stop(i18n.t("hook.wg_vcs_sync.svn_commit_failed", codes=sorted(codes), err=svn.err(r)))
             log(i18n.t("hook.wg_vcs_sync.svn_commit_rejected_retrying", root=root, codes=sorted(codes)))
-            result["pull"]["status"], n_del = _svn_pull(svn, t, retired_rel, env, log, stop_on_skip=True)
+            result["pull"]["status"], n_del = _svn_pull(svn, t, exclude, env, log, stop_on_error=True)
             deleted += n_del
             result["deleted"] = deleted
             targets = collect_targets()   # update 可能改掉本地變更集，重算；空集合 → 沒東西好提交
@@ -1826,7 +1821,7 @@ def _svn_sync(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log: Logge
 # ── 單 root 一輪 + 鎖迴圈 ──
 
 def _sync_root_once(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log: Logger,
-                    retired: Sequence[str], pre_sync: bool, config: Optional[Dict[str, Any]] = None,
+                    pre_sync: bool, config: Optional[Dict[str, Any]] = None,
                     reasons: Sequence[str] = ()) -> Dict[str, Any]:
     """順序固定：拒跑狀態檢查 → 上輪 restore 失敗的恢復 → 索引同步 → commit → 拉 → push。合併中或 detached 時索引檔
     不得被改寫；恢復未完成時不得 commit（上游新增的 atom 會被當成本地刪除）。
@@ -1840,7 +1835,7 @@ def _sync_root_once(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log:
         if pre_sync:
             _sync_indexes(t, float(vs.get("timeout_s", 60)), env, log)
         res = (_git_sync(t, vs, env, log, branch, config, reasons) if t.vcs == "git"
-               else _svn_sync(t, vs, env, log, retired, reasons))
+               else _svn_sync(t, vs, env, log, reasons))
         update_root_record(t, touch_sync=True, last_error=None)
         res["status"] = "ok"
         return res
@@ -1868,8 +1863,8 @@ def _sync_root_once(t: SyncTarget, vs: Dict[str, Any], env: Dict[str, str], log:
         return {"vcs": t.vcs, "root": t.root.as_posix(), "status": "error", "reason": reason}
 
 
-def _merge_target(t: SyncTarget, req: Dict[str, List[str]]) -> Tuple[SyncTarget, List[str]]:
-    """本次 target 與 `.req/` 內所有請求聯集（pathspecs／mem_dirs／retired_paths）。"""
+def _merge_target(t: SyncTarget, req: Dict[str, List[str]]) -> SyncTarget:
+    """本次 target 與 `.req/` 內所有請求聯集（pathspecs／mem_dirs）。"""
     specs = list(t.pathspecs)
     mems = list(t.mem_dirs)
     for s in req.get("pathspecs", []):
@@ -1879,7 +1874,7 @@ def _merge_target(t: SyncTarget, req: Dict[str, List[str]]) -> Tuple[SyncTarget,
         mp = Path(m)
         if mp not in mems:
             mems.append(mp)
-    return SyncTarget(t.vcs, t.root, specs, mems), list(req.get("retired_paths", []))
+    return SyncTarget(t.vcs, t.root, specs, mems)
 
 
 def sync_targets_inline(targets: Sequence[SyncTarget], config: Dict[str, Any],
@@ -1910,12 +1905,9 @@ def sync_targets_inline(targets: Sequence[SyncTarget], config: Dict[str, Any],
         try:
             while True:
                 req, claimed = claim_requests(t.root)
-                merged, merged_retired = _merge_target(t, req)
-                for p in retired_paths:
-                    if p not in merged_retired:
-                        merged_retired.append(p)
+                merged = _merge_target(t, req)
                 reasons = sorted(set(req.get("reasons") or []) | {reason})
-                res = _sync_root_once(merged, vs, env, log, merged_retired, pre_sync, config, reasons)
+                res = _sync_root_once(merged, vs, env, log, pre_sync, config, reasons)
                 if res.get("status") == "ok":
                     ack_requests(claimed)   # 失敗／跳過的請求留在 inflight，下個持鎖者重做
                 rounds += 1

@@ -5,6 +5,8 @@
     vcs_sync_lock_active（SyncReminder 遇 worker 活鎖跳過該 root）；tracking_entries／append_tracking（退縮閘那一問的「追蹤｜…」行）。
   - handlers/post_tool_use.py（one-writer）：parse_receipt / record_atom_op（atom 工具收據入帳）、
     validate_items（收割回報逐項核對）、append_ledger。
+  核對以 atom 工具的收據為真：回報的卡名／路徑跟收據逐字不同但近似（AI 重打長卡名換錯字）且只對上一張，就照收據更正並提示一行；
+  一張收據只給一項認領。
 
 state 分區（全部按 session_id 分區，防共用工作樹的隔壁 session 誤放行）：
   state["atom_ops"][sid]            = [{seq, turn_seq, op, atom, path, index_ok, ok, supersedes, old_path, new_path}]
@@ -16,6 +18,7 @@ state 只讀寫傳入的 dict，write_state 由 handler 做；帳本檔（workfl
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -251,38 +254,98 @@ def _item_route_bad(item: Dict[str, Any], tag: str) -> Optional[str]:
     return None
 
 
-def _item_satisfied(item: Dict[str, Any], receipts: List[Dict[str, Any]]) -> Optional[str]:
-    """單一 item 對 receipts 核對；通過回 None，不過回原因（白話）。欄位已由 _item_fields_bad 把關。"""
+# 卡名近似：AI 在回報裡重打長卡名常換錯一兩個字（異體、繁簡、形近字），核對以收據為真。
+# 比對鍵＝檔名去 .md、去標點底線、casefold；ratio 達門檻，或一方是另一方的子字串且短的一方夠長，就算近似。
+_NEAR_RATIO = 0.85
+_NEAR_SUBSTR_MIN = 8
+_PATH_OPS = {"created": "create", "appended": "append", "replaced": "replace", "retired": "retire"}
+_HINT_MAX = 10
+
+
+def _name_key(value: Any) -> str:
+    stem = _norm_path(value).rsplit("/", 1)[-1]
+    stem = stem[:-3] if stem.endswith(".md") else stem
+    return re.sub(r"[\W_]+", "", stem).casefold()
+
+
+def _is_near(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    short, long_ = sorted((a, b), key=len)
+    if len(short) >= _NEAR_SUBSTR_MIN and short in long_:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= _NEAR_RATIO
+
+
+def _candidates(action: str, receipts: List[Dict[str, Any]]) -> List[Tuple[Tuple[Any, ...], str, Dict[str, Any]]]:
+    """這種 action 能認領的收據：(認領鍵, 拿來跟 item 比的值, 收據)；認領鍵用收據在清單裡的位置（同一次核對內唯一）。
+    寫卡／退役比路徑（認領整張收據）；superseded 比收據 supersedes 裡的卡名（認領那一個名字，
+    同一張 create 收據仍可被「created 新卡」那項認領）。"""
+    if action == "superseded":
+        return [(("s", i, name), name, r)
+                for i, r in enumerate(receipts) if r.get("op") in ("create", "replace")
+                for name in (r.get("supersedes") or [])]
+    op = _PATH_OPS.get(action)
+    field = "old_path" if op == "retire" else "path"
+    return [(("p", i), str(r.get(field) or ""), r) for i, r in enumerate(receipts) if r.get("op") == op]
+
+
+def _missing_reason(action: str, atom: str, item: Dict[str, Any]) -> str:
+    if action == "superseded":
+        return i18n.t("hook.wg_harvest.no_create_replace_receipt", atom=atom)
+    if action == "retired":
+        return i18n.t("hook.wg_harvest.no_retire_receipt_old", atom=atom, path=item.get('path'))
+    return i18n.t("hook.wg_harvest.no_receipt_path", atom=atom, op=_PATH_OPS[action], path=item.get('path'))
+
+
+_NO_EXACT = object()   # _item_satisfied(near=False) 逐字對不上：留給第二輪近似比對
+
+
+def _item_satisfied(item: Dict[str, Any], receipts: List[Dict[str, Any]],
+                    claimed: Optional[set] = None, near: bool = True) -> Tuple[Any, Optional[str]]:
+    """單一 item 對還沒被別項認領的 receipts 核對 → (不過的原因, 卡名更正行)；通過時原因為 None。欄位已由 _item_fields_bad 把關。
+    先逐字對；對不上就找近似（_is_near），唯一命中以收據為真：item 的 atom／path 改成收據的值、留 corrected_from。
+    多個命中或沒命中才擋，原因後面列同類還沒認領的收據讓 AI 直接複製。認領鍵記進 claimed：一張收據只給一項。
+    near=False 時逐字對不上回 _NO_EXACT（_check_items 先讓所有項逐字認領，剩下的才近似，近似項搶不走別項逐字對上的收據）。"""
+    claimed = set() if claimed is None else claimed
     action = str(item.get("action", "") or "")
     atom = str(item.get("atom", "") or "")
-    path = _norm_path(item.get("path"))
     if action == "skip":
-        return None
-    op_by_action = {"created": "create", "appended": "append", "replaced": "replace"}
-    if action in op_by_action:
-        op = op_by_action[action]
-        same = [r for r in receipts if r.get("op") == op and _norm_path(r.get("path")) == path]
-        if not same:
-            return i18n.t("hook.wg_harvest.no_receipt_path", atom=atom, op=op, path=item.get('path'))
-        if not any(r.get("index_ok") for r in same):
-            return i18n.t("hook.wg_harvest.receipt_index_ok_false", atom=atom, op=op)
-        return None
+        return None, None
+    if action != "superseded" and action not in _PATH_OPS:
+        return i18n.t("hook.wg_harvest.unknown_action", atom=atom, action=repr(action)), None
+    value = atom if action == "superseded" else str(item.get("path", "") or "")
+    cands = [c for c in _candidates(action, receipts) if c[0] not in claimed]
+    chosen = [c for c in cands if _norm_path(c[1]) == _norm_path(value)]
+    corrected = False
+    if not chosen and not near:
+        return _NO_EXACT, None
+    if not chosen:
+        near_targets = {_norm_path(c[1]) for c in cands if _is_near(_name_key(value), _name_key(c[1]))}
+        if len(near_targets) != 1:
+            reason = _missing_reason(action, atom, item)
+            targets = list(dict.fromkeys(c[1] for c in cands))[:_HINT_MAX]
+            if targets:
+                reason += i18n.t("hook.wg_harvest.unclaimed_receipts_hint",
+                                 paths="".join("\n      " + t for t in targets))
+            return reason, None
+        chosen = [c for c in cands if _norm_path(c[1]) in near_targets]
+        corrected = True
+    if action != "retired" and not any(c[2].get("index_ok") for c in chosen):
+        if action == "superseded":
+            return i18n.t("hook.wg_harvest.superseding_receipt_has_index", atom=atom), None
+        return i18n.t("hook.wg_harvest.receipt_index_ok_false", atom=atom, op=_PATH_OPS.get(action, "")), None
+    pick = next((c for c in chosen if c[2].get("index_ok")), chosen[0])
+    claimed.add(pick[0])
+    if not corrected:
+        return None, None
+    item["corrected_from"] = {"atom": atom, "path": item.get("path")}
     if action == "superseded":
-        hits = [
-            r for r in receipts
-            if r.get("op") in ("create", "replace") and atom in (r.get("supersedes") or [])
-        ]
-        if not hits:
-            return i18n.t("hook.wg_harvest.no_create_replace_receipt", atom=atom)
-        if not any(r.get("index_ok") for r in hits):
-            return i18n.t("hook.wg_harvest.superseding_receipt_has_index", atom=atom)
-        return None
-    if action == "retired":
-        hits = [r for r in receipts if r.get("op") == "retire" and _norm_path(r.get("old_path")) == path]
-        if not hits:
-            return i18n.t("hook.wg_harvest.no_retire_receipt_old", atom=atom, path=item.get('path'))
-        return None
-    return i18n.t("hook.wg_harvest.unknown_action", atom=atom, action=repr(action))
+        item["atom"] = pick[1]
+        return None, i18n.t("hook.wg_harvest.name_corrected_from_receipt", reported=atom, receipt=pick[1])
+    item["path"] = pick[1]
+    item["atom"] = str(pick[2].get("atom") or "") or atom
+    return None, i18n.t("hook.wg_harvest.name_corrected_from_receipt", reported=value, receipt=pick[1])
 
 
 def receipt_layer(path: Any, org_root: Optional[Path]) -> Optional[str]:
@@ -333,27 +396,41 @@ def layer_mismatches(items: List[Dict[str, Any]], receipts: List[Dict[str, Any]]
 
 def validate_items(items: Any, receipts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
     """items（list 或 JSON 字串）先驗必要欄位、再逐項對 receipt → (正規化 items, pending 原因列)。
-    pending 空＝validated；任一項欄位不合格即整份不 validated。"""
+    pending 空＝validated；任一項欄位不合格即整份不 validated。卡名近似照收據更正的規則見 _item_satisfied。"""
+    norm, pending, _corrections = _check_items(items, receipts)
+    return norm, pending
+
+
+def _check_items(items: Any, receipts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """validate_items 的本體，多回一列卡名更正行（照收據改了哪些 item）。items 逐項複製後才改，不動呼叫端的原物件。"""
     if isinstance(items, str):
         try:
             items = json.loads(items)
         except (json.JSONDecodeError, ValueError):
-            return [], [i18n.t("hook.wg_harvest.items_valid_json", items=items[:80])]
+            return [], [i18n.t("hook.wg_harvest.items_valid_json", items=items[:80])], []
     if items is None:
         items = []
     if not isinstance(items, list):
-        return [], [i18n.t("hook.wg_harvest.items_must_list")]
+        return [], [i18n.t("hook.wg_harvest.items_must_list")], []
     norm: List[Dict[str, Any]] = []
-    pending: List[str] = []
+    claimed: set = set()
+    results: List[Tuple[Any, Optional[str]]] = []   # 照 items 原順序：(不過的原因, 更正行)
+    retry: List[Tuple[int, Dict[str, Any]]] = []      # 逐字對不上的項：(在 results 的位置, item)
     for raw in items:
         if not isinstance(raw, dict):
-            pending.append(i18n.t("hook.wg_harvest.item_object", raw=str(raw)[:60]))
+            results.append((i18n.t("hook.wg_harvest.item_object", raw=str(raw)[:60]), None))
             continue
-        norm.append(raw)
-        why = _item_fields_bad(raw) or _item_satisfied(raw, receipts)
-        if why:
-            pending.append(why)
-    return norm, pending
+        item = dict(raw)
+        norm.append(item)
+        bad = _item_fields_bad(item)
+        results.append((bad, None) if bad else _item_satisfied(item, receipts, claimed, near=False))
+        if results[-1][0] is _NO_EXACT:
+            retry.append((len(results) - 1, item))
+    for pos, item in retry:   # 第二輪：逐字對不上的才近似比對
+        results[pos] = _item_satisfied(item, receipts, claimed, near=True)
+    pending = [why for why, _fix in results if why]
+    corrections = [fix for _why, fix in results if fix]
+    return norm, pending, corrections
 
 
 def validated_retired_paths(sec: Dict[str, Any], receipts: List[Dict[str, Any]]) -> List[str]:
@@ -376,7 +453,7 @@ def apply_report(
 ) -> Dict[str, Any]:
     """收割回報落本 session 分區；validated 才更新冷卻（last_valid_harvest_turn）與收據游標，並把判欠次數歸零。回該分區。"""
     receipts = receipts_since_last_validated(state, sid)
-    norm_items, pending = validate_items(items, receipts)
+    norm_items, pending, corrections = _check_items(items, receipts)
     retired_paths = validated_retired_paths({"validated": not pending, "items": norm_items}, receipts)
     kh = state.setdefault("knowledge_harvest", {})
     if not isinstance(kh, dict):
@@ -388,7 +465,9 @@ def apply_report(
         "pending": pending,
         "validated": not pending,
         "retired_paths": retired_paths,
+        # 給模型的不擋提示行（handler 原樣轉給模型）：卡名照收據更正在前，落層不符在後
         "layer_mismatch": layer_mismatches(norm_items, receipts),
+        "name_corrections": corrections,   # 卡名照收據更正的提示行（只提示，不影響 validated）
         "note": str(note or "")[:300],
         "at": _now_iso(),
         "last_valid_harvest_turn": prev.get("last_valid_harvest_turn"),
