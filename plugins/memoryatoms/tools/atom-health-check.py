@@ -223,54 +223,58 @@ def parse_related(fm: dict) -> list[str]:
     return split_related(fm.get("Related", "") or fm.get("related", ""))
 
 
-def resolve_ref(ref: str, atoms: dict[str, Path], aliases: dict[str, str]) -> str | None:
-    """Resolve a Related reference to an atom name. Returns atom name or None."""
+def names_on_disk() -> set[str]:
+    """本層與上層所有 .md 的實際檔名（不含副檔名），含不算卡片的檔。
+    名字取自目錄列表：拿字面檔名去查，Windows 會照問的大小寫回「有」，換到 Linux 卻是死連結。"""
+    return {md.stem for root in (MEMORY_ROOT, *EXTRA_SCAN_ROOTS) for md in root.rglob("*.md")}
+
+
+def resolve_ref(ref: str, atoms: dict[str, Path], aliases: dict[str, str], on_disk: set[str]) -> str | None:
+    """Resolve a Related reference to an atom name, case-sensitively on every OS. Returns atom name or None."""
     if ref in atoms:
         return ref
-    # Check if ref is a MEMORY.md alias
-    if ref in aliases:
-        stem = aliases[ref]
-        if stem in atoms:
-            return stem
-        # Alias target might be in SKIP_FILES but still valid on disk
-        for md in MEMORY_ROOT.rglob(f"{stem}.md"):
-            return stem
+    # Check if ref is a MEMORY.md alias (its target might be in SKIP_FILES but still valid on disk)
+    stem = aliases.get(ref)
+    if stem is not None and (stem in atoms or stem in on_disk):
+        return stem
     # Check reverse alias (stem mentioned but alias is canonical)
     for alias, stem in aliases.items():
         if ref == stem and alias in atoms:
             return alias
-    # Last resort: check if file exists on disk (covers SKIP_FILES entries)
-    for md in MEMORY_ROOT.rglob(f"{ref}.md"):
-        return ref
-    # Cross-layer: fall back to extra roots (project → global up-ref is valid)
-    for extra in EXTRA_SCAN_ROOTS:
-        for md in extra.rglob(f"{ref}.md"):
-            return ref
-    return None
+    # Last resort: on disk but not a card (SKIP_FILES), or a card of an upper layer (project → global up-ref is valid)
+    return ref if ref in on_disk else None
 
 
 def validate_refs(atoms: dict[str, Path], aliases: dict[str, str] | None = None) -> list[dict]:
-    """Check that all Related references point to existing atoms."""
+    """Check that all Related references point to existing atoms.
+    只有大小寫和檔名不同的也算指不到，該項多帶 actual_name＝實際檔名。"""
     aliases = aliases or {}
+    on_disk = names_on_disk()
+    by_fold = {n.casefold(): n for n in on_disk}
     issues = []
     for name, path in sorted(atoms.items()):
-        fm = parse_frontmatter(path)
-        related = parse_related(fm)
-        for ref in related:
-            if resolve_ref(ref, atoms, aliases) is None:
-                issues.append({
-                    "atom": name,
-                    "missing_ref": ref,
-                    "file": str(path),
-                })
+        for ref in parse_related(parse_frontmatter(path)):
+            if resolve_ref(ref, atoms, aliases, on_disk) is not None:
+                continue
+            issue = {"atom": name, "missing_ref": ref, "file": str(path)}
+            actual = by_fold.get(ref.casefold())
+            if actual:
+                issue["actual_name"] = actual
+            issues.append(issue)
     return issues
 
 
-def auto_fix_broken_refs(broken: list[dict]) -> list[dict]:
-    """Remove broken refs from their source atom's Related field.
+def broken_ref_text(b: dict) -> str:
+    """一筆死連結給人看的一行。"""
+    why = (t("cli.atom_health_check.case_differs", name=b["actual_name"]) if "actual_name" in b else "not found")
+    return f"❌ {b['atom']} → {b['missing_ref']} ({why})"
 
-    Returns list of applied fixes. A broken ref means the target doesn't exist
-    in MEMORY_ROOT nor any EXTRA_SCAN_ROOTS, so removal is safe.
+
+def auto_fix_broken_refs(broken: list[dict]) -> list[dict]:
+    """Fix broken refs in their source atom's Related field: a ref that only differs in letter case
+    is rewritten to the actual name; any other target exists in no scanned root, so it is removed.
+
+    Returns list of applied fixes (renamed_to: the actual name, None when removed).
     """
     fixes = []
     for b in broken:
@@ -285,14 +289,18 @@ def auto_fix_broken_refs(broken: list[dict]) -> list[dict]:
             continue
         items = split_related(m.group(1))
         missing = b["missing_ref"]
-        new_items = [i for i in items if i != missing]
-        if len(new_items) == len(items):
+        actual = b.get("actual_name")
+        if missing not in items:
             continue
+        if actual and actual not in items:
+            new_items = [actual if i == missing else i for i in items]
+        else:
+            new_items = [i for i in items if i != missing]
         new_line = f"- Related: {', '.join(new_items) if new_items else '(none)'}"
         # 走 funnel：write_text_lf（一律 LF）+ audit
         write_raw(path, text.replace(m.group(0), new_line, 1),
                   source="tool:atom-health-check", op="broken-ref-remove")
-        fixes.append({"atom": b["atom"], "removed_ref": missing, "file": str(path)})
+        fixes.append({"atom": b["atom"], "removed_ref": missing, "renamed_to": actual, "file": str(path)})
     return fixes
 
 
@@ -972,7 +980,7 @@ def print_text_report(report: dict):
     if report["broken_refs"]:
         print("── Broken References ──")
         for b in report["broken_refs"]:
-            print(f"  ❌ {b['atom']} → {b['missing_ref']} (not found)")
+            print(f"  {broken_ref_text(b)}")
         print()
     else:
         print("── Broken References: None ✅ ──\n")
@@ -1055,7 +1063,7 @@ def main():
     parser = argparse.ArgumentParser(description="Atom Health Check")
     parser.add_argument("--validate-refs", action="store_true", help="Check Related references exist")
     parser.add_argument("--fix-refs", action="store_true", help=t("cli.atom_health_check.fix_refs"))
-    parser.add_argument("--auto-fix-broken", action="store_true", help="Auto-remove broken Related refs from source atoms (unresolvable targets)")
+    parser.add_argument("--auto-fix-broken", action="store_true", help="Fix broken Related refs in source atoms: correct the letter case, remove unresolvable targets")
     parser.add_argument("--stale-check", action="store_true", help="List atoms with Last-used > 60 days")
     parser.add_argument("--deps-check", action="store_true",
                         help=t("cli.atom_health_check.deps_check"))
@@ -1103,7 +1111,7 @@ def main():
             print(f"=== Atom Health: {args.atom} ===")
             if report["broken_refs"]:
                 for b in report["broken_refs"]:
-                    print(f"❌ {b['atom']} → {b['missing_ref']} (not found)")
+                    print(broken_ref_text(b))
             else:
                 print("✅ No broken references.")
             if report["missing_reverse_refs"]:
@@ -1136,8 +1144,9 @@ def main():
             print(json.dumps({"fixes": fixes, "count": len(fixes)}, indent=2, ensure_ascii=False))
         elif fixes:
             for f in fixes:
-                print(f"✅ {f['atom']} — removed broken ref: {f['removed_ref']}")
-            print(f"\nRemoved {len(fixes)} broken reference(s).")
+                print(f"✅ {f['atom']} — " + (f"renamed ref: {f['removed_ref']} → {f['renamed_to']}" if f["renamed_to"]
+                                              else f"removed broken ref: {f['removed_ref']}"))
+            print(f"\nFixed {len(fixes)} broken reference(s).")
         else:
             print("✅ No broken references to fix.")
         sys.exit(0)
@@ -1150,7 +1159,7 @@ def main():
         else:
             if broken:
                 for b in broken:
-                    print(f"❌ {b['atom']} → {b['missing_ref']} (not found)")
+                    print(broken_ref_text(b))
             else:
                 print("✅ All Related references valid.")
             if reverse:

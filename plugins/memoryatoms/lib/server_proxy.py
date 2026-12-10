@@ -364,8 +364,38 @@ def server_ollama_url(host: str, port: Any, embed_port: Any = None) -> str:
     return f"http://{netloc}:{int(port)}{OLLAMA_PROXY_PREFIX}"
 
 
-def machine_id(data_root: Path) -> str:
-    """機器代號：workflow/config.local.json 的 machine_id；沒有就產 uuid4 前 12 碼存進去（伺服器端離線匯出工具讀同一個鍵）。
+def hardware_id() -> Optional[str]:
+    """這台電腦的作業系統機器識別碼（Windows：登錄 MachineGuid；Linux：/etc/machine-id；macOS：IOPlatformUUID）。
+    任何一步失敗或是空值都回 None，不印錯。"""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                                0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                val = winreg.QueryValueEx(k, "MachineGuid")[0]
+        elif sys.platform == "darwin":
+            out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            val = m.group(1) if m else ""
+        else:
+            val = ""
+            for f in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+                try:
+                    val = Path(f).read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if val:
+                    break
+        return str(val).strip() or None
+    except Exception:
+        return None
+
+
+def machine_id(data_root: Path, user: str = "") -> str:
+    """機器代號：workflow/config.local.json 的 machine_id（伺服器端離線匯出工具讀同一個鍵）。
+    已有碼就原樣沿用，不改不重寫。沒有才產新碼：硬體識別碼加帳號的雜湊前 12 碼，
+    所以檔掉了再產會是同一個；同一台不同帳號碼不同。取不到硬體識別碼才退回隨機 uuid4 前 12 碼。
     只有 RemoteServer 會叫：沒設伺服器的機器不多寫這個鍵。"""
     path = data_root / MACHINE_CONFIG_REL
     cfg = _read_json(path)
@@ -373,8 +403,13 @@ def machine_id(data_root: Path) -> str:
     mid = str(cfg.get("machine_id") or "").strip()
     if mid:
         return mid
-    import uuid
-    mid = uuid.uuid4().hex[:12]
+    hw = hardware_id()
+    if hw:
+        import hashlib
+        mid = hashlib.sha256(f"{hw}\n{user}".encode()).hexdigest()[:12]
+    else:
+        import uuid
+        mid = uuid.uuid4().hex[:12]
     cfg["machine_id"] = mid
     try:
         _write_json(path, cfg)
@@ -924,7 +959,7 @@ class RemoteServer(ServerProxy):
     # 身分
     def machine_id(self) -> str:
         if not self._mid:
-            self._mid = machine_id(self.data_root)
+            self._mid = machine_id(self.data_root, self.identity.user)
         return self._mid
 
     def who(self) -> Dict[str, str]:

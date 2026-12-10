@@ -42,6 +42,7 @@
  "cli.atom_heal.repoint_missing": "repoint target {target} does not exist",
  "cli.atom_heal.stale_note": "stale is not broken; just wake it up (file untouched)",
  "cli.atom_health_check.backlinks_note": "Backlinks are now computed from the index (sync-atom-index -> wg_atoms.load_link_graph) and are no longer written into the linked files.",
+ "cli.atom_health_check.case_differs": "letter case differs; the file is named {name}",
  "cli.atom_health_check.coverage": "Depends coverage {with_depends}/{total} = {ratio}",
  "cli.atom_health_check.dep_newer": "🕐 Dependency newer than card: atom {atom} depends on {dep}, changed at {changed} ({source}); card last verified {verified} ({verified_source}){tie}",
  "cli.atom_health_check.deps_check": "Dangling-dependency check: atoms whose path-type Depends point to a nonexistent path, plus dependencies newer than the card (last VCS change date; mtime if not under VCS)",

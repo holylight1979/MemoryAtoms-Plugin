@@ -42,6 +42,7 @@
  "cli.atom_heal.repoint_missing": "repoint 目標 {target} 不存在",
  "cli.atom_heal.stale_note": "stale 非壞，喚醒即可（不改檔）",
  "cli.atom_health_check.backlinks_note": "反向連結改由索引計算（sync-atom-index → wg_atoms.load_link_graph），不再寫進被連的檔。",
+ "cli.atom_health_check.case_differs": "大小寫不同，檔名是 {name}",
  "cli.atom_health_check.coverage": "Depends 覆蓋率 {with_depends}/{total} = {ratio}",
  "cli.atom_health_check.dep_newer": "🕐 依賴比卡新：atom {atom} 依賴 {dep} 改於 {changed}（{source}），卡最近驗證 {verified}（{verified_source}）{tie}",
  "cli.atom_health_check.deps_check": "壞滅緣檢查：path 型 Depends 指向不存在路徑的 atoms＋依賴比卡新（版控最後變更日，非版控退 mtime）",

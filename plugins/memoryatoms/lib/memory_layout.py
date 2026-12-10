@@ -36,7 +36,8 @@ COMMON_DIRS = frozenset({
 COMMON_FILES = frozenset({"memory.md", "_atom_index.md", "_atom_index.json", "_atom_index.json.lock", ".gitignore", "_roles.md", "_merge_history.log"})   # .lock＝索引的寫鎖旁檔（lib/atom_index_json.index_lock），寫完可能留著、不進版控；_merge_history.log＝併卡紀錄（SPEC §10），tools/workflow-guardian-mcp/lib/funnel.js、tools/conflict-review.py、heal-review.py、atom-heal.py、memory-conflict-detector.py 往各層記憶根 append
 # 只有根層准放的（範疇資料夾另由 taxonomy.json 給）。本地區 _local/ 與它的目錄檔 _local_catalog.md 已退場、不在清單：
 # 沒有的機器建不出來（PreToolUse 閘），還留著的由健檢列紅追到搬走（開場另有一行怎麼搬）。
-ROOT_ONLY_DIRS = frozenset({"_reference", "_vectordb", "_by_language", "templates", "wisdom"})
+ROOT_ONLY_DIRS = frozenset({"_reference", "_vectordb", "_by_language", "templates", "wisdom",
+                            "_heal_review"})   # 記憶自癒（tools/atom-heal.py）修不好、等人裁決的卡；只寫資料根
 ROOT_ONLY_FILES = frozenset({"_index.md", "_promotion_audit.jsonl", "project-registry.json",
                              "_machine_index.json"})   # 不推根層的複本自己寫的卡的登記（lib/atom_index_json），不進版控
 

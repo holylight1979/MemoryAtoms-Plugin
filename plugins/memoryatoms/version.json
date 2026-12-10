@@ -1,7 +1,7 @@
 {
   "_doc": "版本標識檔。guardian＝Workflow Guardian（hooks + MCP server）版本，Dashboard 標題與 MCP serverInfo 顯示；atom_memory＝原子記憶系統版本；release_date＝此版本正式發布日；release_theme＝此版本主題一句話。程式讀者：tools/workflow-guardian-mcp/lib/paths.js（只取 guardian / atom_memory）與 tools/install.py --verify（確認本檔可讀）；文件讀者 TECH.md。",
-  "guardian": "6.9.4",
+  "guardian": "6.9.5",
   "atom_memory": "6.1",
-  "release_date": "2026-12-09",
-  "release_theme": "Role-aware extraction routing: an organization-level policy file sets the default layer per role, a project-level file supplies evidence globs, and extraction routes a captured idea by lifecycle stage (ideation to a personal staging note, trial to a personal card, planned to a card pinned to its document, confirmed to shared), narrowing only, never widening; with no policy file nothing changes. Also: hello carries roles, the harvest check trusts receipts (a near-miss card name matching exactly one receipt is corrected instead of blocked), the SVN memory sync deletes moved or retired cards itself, and the vector service compacts small fragments and raises its open-file limit."
+  "release_date": "2026-12-10",
+  "release_theme": "Related links that differ only in letter case are reported on every OS and corrected by auto-fix; machine ids stay stable when the local config is lost; the heal review folder is an allowed root item"
 }
